@@ -19,8 +19,6 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
-#include "llvm/IR/CFG.h"
-#include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -37,9 +35,12 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <stdexcept>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
+
+using llvm::createStringError;
+using llvm::Error;
 
 namespace qir {
 
@@ -53,13 +54,15 @@ static bool isIrreversible(const llvm::CallBase& call) {
   return callee != nullptr && callee->hasFnAttribute(IRREVERSIBLE_ATTR);
 }
 
-static void requireTerminalIrreversibleRegion(llvm::CallInst& boundary) {
+/// Find the exit code on the unconditional path discarded by Base extraction.
+static llvm::Expected<llvm::Value*>
+terminalExitCode(llvm::CallInst& boundary,
+                 const llvm::DominatorTree& dominators) {
   llvm::SmallPtrSet<llvm::BasicBlock*, 8> visited;
-  llvm::SmallVector<llvm::BasicBlock*> pending;
-
-  auto inspect = [&](llvm::BasicBlock& block,
-                     llvm::BasicBlock::iterator begin) {
-    for (auto it = begin; it != block.end(); ++it) {
+  auto* block = boundary.getParent();
+  auto begin = boundary.getIterator();
+  while (visited.insert(block).second) {
+    for (auto it = begin; it != block->end(); ++it) {
       const auto* call = llvm::dyn_cast<llvm::CallBase>(&*it);
       const auto* callee =
           call == nullptr ? nullptr
@@ -68,32 +71,33 @@ static void requireTerminalIrreversibleRegion(llvm::CallInst& boundary) {
       if (callee != nullptr &&
           callee->getName().starts_with("__quantum__qis__") &&
           !isIrreversible(*call)) {
-        throw std::invalid_argument(TERMINAL_REGION_ERROR.str());
+        return createStringError(
+            std::make_error_code(std::errc::invalid_argument),
+            TERMINAL_REGION_ERROR);
       }
     }
-
-    auto* terminator = block.getTerminator();
-    if (terminator->getNumSuccessors() > 1) {
-      throw std::invalid_argument(TERMINAL_REGION_ERROR.str());
+    auto* terminator = block->getTerminator();
+    if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(terminator)) {
+      auto* code = ret->getReturnValue();
+      if (!dominators.dominates(code, &boundary)) {
+        return createStringError(
+            std::errc::invalid_argument,
+            "QIR exit code depends on discarded instructions");
+      }
+      return code;
     }
-    for (auto* successor : llvm::successors(&block)) {
-      pending.emplace_back(successor);
+    const auto* branch = llvm::dyn_cast<llvm::UncondBrInst>(terminator);
+    if (branch == nullptr) {
+      break;
     }
-  };
-
-  auto* boundaryBlock = boundary.getParent();
-  visited.insert(boundaryBlock);
-  inspect(*boundaryBlock, boundary.getIterator());
-  while (!pending.empty()) {
-    auto* block = pending.pop_back_val();
-    if (!visited.insert(block).second) {
-      throw std::invalid_argument(TERMINAL_REGION_ERROR.str());
-    }
-    inspect(*block, block->begin());
+    block = branch->getSuccessor();
+    begin = block->begin();
   }
+  return createStringError(std::make_error_code(std::errc::invalid_argument),
+                           TERMINAL_REGION_ERROR);
 }
 
-static void validateAdaptiveStateExtraction(llvm::Function& entryPoint) {
+static Error validateAdaptiveStateExtraction(llvm::Function& entryPoint) {
   llvm::SmallPtrSet<llvm::Function*, 8> visited;
   llvm::SmallVector<llvm::Function*> pending{&entryPoint};
   while (!pending.empty()) {
@@ -111,7 +115,8 @@ static void validateAdaptiveStateExtraction(llvm::Function& entryPoint) {
             call->getCalledOperand()->stripPointerCasts());
         if (!llvm::isa<llvm::CallInst>(call) || callee == nullptr ||
             callee == &entryPoint) {
-          throw std::invalid_argument(
+          return createStringError(
+              std::make_error_code(std::errc::invalid_argument),
               "Adaptive QIR state extraction requires direct calls without "
               "entry-point recursion");
         }
@@ -132,39 +137,48 @@ static void validateAdaptiveStateExtraction(llvm::Function& entryPoint) {
         if ((name == "__quantum__rt__read_result" && !outputOnlyRead) ||
             name == "__quantum__qis__reset__body" ||
             (isIrreversible(*call) && name != "__quantum__qis__mz__body")) {
-          throw std::invalid_argument(
+          return createStringError(
+              std::make_error_code(std::errc::invalid_argument),
               "Adaptive QIR state extraction does not support "
               "measurement-dependent computation or resets");
         }
         if (!callee->isIntrinsic() && !name.starts_with("__quantum__")) {
-          throw std::invalid_argument("Adaptive QIR state extraction cannot "
-                                      "prove external call effects");
+          return createStringError(
+              std::make_error_code(std::errc::invalid_argument),
+              "Adaptive QIR state extraction cannot "
+              "prove external call effects");
         }
         if (name == "__quantum__rt__initialize" &&
             &instruction != &entryPoint.getEntryBlock().front()) {
-          throw std::invalid_argument(
+          return createStringError(
+              std::make_error_code(std::errc::invalid_argument),
               "Adaptive QIR state extraction requires initialization at entry");
         }
       }
     }
   }
+  return Error::success();
 }
 
-bool prepareForStateExtraction(llvm::Function& entryPoint) {
+llvm::Expected<bool> prepareForStateExtraction(llvm::Function& entryPoint) {
   if (!entryPoint.getReturnType()->isIntegerTy(64) || !entryPoint.arg_empty()) {
-    throw std::invalid_argument(
+    return createStringError(
+        std::make_error_code(std::errc::invalid_argument),
         "QIR state extraction requires an i64() entry point");
   }
 
   const auto profile = entryPoint.getFnAttribute(QIR_PROFILES_ATTR);
   if (profile.isStringAttribute() &&
       profile.getValueAsString().compare(ADAPTIVE_PROFILE) == 0) {
-    validateAdaptiveStateExtraction(entryPoint);
+    if (auto error = validateAdaptiveStateExtraction(entryPoint)) {
+      return error;
+    }
     return false;
   }
   if (!profile.isStringAttribute() ||
       profile.getValueAsString().compare(BASE_PROFILE) != 0) {
-    throw std::invalid_argument(
+    return createStringError(
+        std::make_error_code(std::errc::invalid_argument),
         "QIR state extraction requires a Base or Adaptive Profile entry point");
   }
 
@@ -179,7 +193,8 @@ bool prepareForStateExtraction(llvm::Function& entryPoint) {
           call->getCalledOperand()->stripPointerCasts());
       if (!llvm::isa<llvm::CallInst>(call) || callee == nullptr ||
           !callee->isDeclaration()) {
-        throw std::invalid_argument(
+        return createStringError(
+            std::make_error_code(std::errc::invalid_argument),
             "QIR state extraction requires direct calls to declared functions");
       }
       if (isIrreversible(*call)) {
@@ -201,16 +216,21 @@ bool prepareForStateExtraction(llvm::Function& entryPoint) {
   }
   for (auto* call : irreversibleCalls) {
     if (boundary != call && !dominators.dominates(boundary, call)) {
-      throw std::invalid_argument(TERMINAL_REGION_ERROR.str());
+      return createStringError(
+          std::make_error_code(std::errc::invalid_argument),
+          TERMINAL_REGION_ERROR.str());
     }
   }
 
-  requireTerminalIrreversibleRegion(*boundary);
+  auto code = terminalExitCode(*boundary, dominators);
+  if (!code) {
+    return code.takeError();
+  }
   auto* prefix = boundary->getParent();
   prefix->splitBasicBlock(boundary, "state-extraction.discarded");
   auto* oldTerminator = prefix->getTerminator();
   llvm::IRBuilder<> builder(oldTerminator);
-  builder.CreateRet(llvm::Constant::getNullValue(entryPoint.getReturnType()));
+  builder.CreateRet(*code);
   oldTerminator->eraseFromParent();
   llvm::removeUnreachableBlocks(entryPoint);
   return true;

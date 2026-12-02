@@ -11,41 +11,43 @@
 #include "dd/DDDefinitions.hpp"
 #include "dd/Export.hpp"
 #include "dd/Package.hpp"
+#include "dd/ShotStreams.hpp"
 #include "mqt/Compiler/Programs.h"
 #include "mqt/Dialect/MQT/IR/MQTDialect.h"
 #include "mqt/Dialect/QCO/Utils/DDFunctionality.h"
 #include "mqt/Dialect/QIR/Execution/JIT/Session.h"
 #include "mqt/Dialect/QIR/Execution/Runtime/Runtime.h"
-#include "mqt/Target/OpenQASM/TranslateOpenQASMToQC.h"
+#include "mqt/Dialect/QIR/QIRDefinitions.h"
 #include "qdmi/common/Diagnostics.hpp"
 
+#include "NativeCommands.h"
 #include "WorkerProtocol.hpp"
+#include "WorkerTransport.hpp"
 
 #include "qdmi/constants.h"
 
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Support/Error.h"
-#include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/Support/raw_socket_stream.h"
+#include "llvm/Support/thread.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
-#include <future>
 #include <map>
 #include <memory>
 #include <optional>
-#include <random>
-#include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
+
+using llvm::raw_string_ostream;
+using qdmi::dd::WorkerStream;
 
 namespace {
 void appendShot(std::string& packed, std::string_view shot) {
@@ -57,29 +59,15 @@ void appendShot(std::string& packed, std::string_view shot) {
   packed.push_back(',');
 }
 
-[[nodiscard]] auto parseQASMToQCO(const std::string_view source)
-    -> llvm::FailureOr<mlir::QCOProgram> {
-  auto context = mlir::createCompilerContext();
-  auto moduleOp = mlir::qc::translateOpenQASMToQC(source, context.get());
-  if (!moduleOp) {
-    return llvm::failure();
-  }
-  auto qcProgram =
-      mlir::QCProgram::fromModule(std::move(context), std::move(moduleOp));
-  if (llvm::failed(qcProgram)) {
-    return llvm::failure();
-  }
-  return std::move(*qcProgram).intoQCO();
-}
-
 struct Execution {
-  llvm::raw_socket_stream* stream_;
+  const WorkerStream* stream_;
   std::string_view program_;
   size_t numShots_;
   std::optional<uint64_t> seed_;
   bool captureQIROutput_;
   size_t maxWorkers_;
   bool automaticWorkers_;
+  uint16_t maxQubits_;
   std::optional<std::string> qirOutput_;
   std::optional<qdmi::dd::OutputTemplate> outputTemplate_;
   std::string shots_;
@@ -94,12 +82,18 @@ struct Execution {
             *stream_, qdmi::dd::encode(qdmi::dd::WorkerSlots{desired})) ||
         !qdmi::dd::readFrame(*stream_, bytes) ||
         !qdmi::dd::decode(bytes, slots) || slots.count > desired) {
-      throw std::runtime_error("DDSIM worker slot exchange failed");
+      qdmi::diagnostics::error("DDSIM worker slot exchange failed");
+      return 0;
     }
     return slots.count;
   }
   bool qasmProgram() {
-    auto qcoProgram = parseQASMToQCO(program_);
+    auto qcProgram = mlir::QCProgram::fromOpenQASMString(program_);
+    if (!qcProgram) {
+      qdmi::diagnostics::error("{0}", llvm::toString(qcProgram.takeError()));
+      return false;
+    }
+    auto qcoProgram = std::move(*qcProgram).intoQCO();
     if (llvm::failed(qcoProgram)) {
       return false;
     }
@@ -111,15 +105,13 @@ struct Execution {
     }
     if (numShots_ != 0) {
       mlir::qco::DDSamplingState retainedState;
-      const size_t workers =
-          automaticWorkers_
-              ? std::min(maxWorkers_,
-                         std::clamp(numShots_ / 256, size_t{1}, size_t{8}))
-              : maxWorkers_;
+      const size_t workers = automaticWorkers_ ? 0 : maxWorkers_;
       auto counts = mlir::qco::sample(
           entryPoint, numShots_, seed_.value_or(0),
-          mlir::qco::DDArgumentBindings{}, nullptr, &retainedState, {}, workers,
-          [&](size_t desired) { return requestWorkers(desired); });
+          mlir::qco::DDArgumentBindings{}, nullptr, &retainedState,
+          {.maxQubits = maxQubits_}, workers, [&](size_t desired) {
+            return requestWorkers(std::min(desired, maxWorkers_));
+          });
       if (llvm::failed(counts)) {
         return false;
       }
@@ -128,24 +120,45 @@ struct Execution {
       stateVecDD_ = retainedState.state;
       return true;
     }
-    dd_ = std::make_unique<dd::Package>();
-    auto state = mlir::qco::simulateStatevector(entryPoint, *dd_);
+    dd_ = llvm::cantFail(dd::Package::create(0));
+    auto state = mlir::qco::simulateStatevector(entryPoint, *dd_,
+                                                mlir::qco::DDArgumentBindings{},
+                                                {.maxQubits = maxQubits_});
     if (llvm::failed(state)) {
       return false;
     }
     stateVecDD_ = *state;
     return true;
   }
-  bool qirProgram() {
+  bool qirProgram(QDMI_Program_Format format) {
     const llvm::StringRef irBytes(program_.data(), program_.size());
+    const bool binary = format == QDMI_PROGRAM_FORMAT_QIRBASEMODULE ||
+                        format == QDMI_PROGRAM_FORMAT_QIRADAPTIVEMODULE;
+    if (binary !=
+        (llvm::identify_magic(irBytes) == llvm::file_magic::bitcode)) {
+      qdmi::diagnostics::error(
+          "QIR encoding does not match the submitted program format");
+      return false;
+    }
+    const auto profile = format == QDMI_PROGRAM_FORMAT_QIRBASEMODULE ||
+                                 format == QDMI_PROGRAM_FORMAT_QIRBASESTRING
+                             ? ::qir::BASE_PROFILE
+                             : ::qir::ADAPTIVE_PROFILE;
     const bool sampling = numShots_ != 0;
     const bool capture = sampling && captureQIROutput_;
-    std::optional<llvm::raw_string_ostream> output;
-    auto jitSession = qir::JitSession(
+    std::optional<raw_string_ostream> output;
+    auto created = ::qir::JitSession::create(
         irBytes, "QDMI job",
-        sampling ? qir::Execution::Sampling : qir::Execution::StateExtraction,
+        sampling ? ::qir::Execution::Sampling
+                 : ::qir::Execution::StateExtraction,
         sampling ? seed_ : std::nullopt,
-        capture ? &output.emplace(qirOutput_.emplace()) : nullptr);
+        capture ? &output.emplace(qirOutput_.emplace()) : nullptr, maxQubits_,
+        profile);
+    if (!created) {
+      llvm::errs() << llvm::toString(created.takeError()) << "\n";
+      return false;
+    }
+    auto& jitSession = **created;
     auto& runtime = jitSession.runtime();
     if (capture) {
       // Constructors run before sampling; the schema header still comes first.
@@ -160,16 +173,25 @@ struct Execution {
         std::clamp(numShots_ / (large ? 32 : 256), size_t{1},
                    large ? size_t{32} : size_t{8});
     size_t workers = 1;
+    size_t streamCount = 1;
     if (sampling && !jitSession.canSampleTerminal() &&
         (capture || !jitSession.canSampleBranches())) {
       workers =
           automaticWorkers_ ? std::min(maxWorkers_, automatic) : maxWorkers_;
+      workers = std::min(workers, numShots_);
+      streamCount = workers;
       if (workers > 1) {
         workers = requestWorkers(workers);
+        if (workers == 0) {
+          return false;
+        }
       }
     }
-    if (workers == 1) {
-      std::optional<qir::SampledOutput> terminalOutput;
+    if (!seed_) {
+      streamCount = workers;
+    }
+    if (streamCount == 1) {
+      std::optional<::qir::SampledOutput> terminalOutput;
       std::map<std::string, size_t> outcomes;
       const auto emit = [&](std::string_view shot) {
         if (shots_.empty() && jitSession.canSampleTerminal() &&
@@ -178,121 +200,162 @@ struct Execution {
         }
         appendShot(shots_, shot);
       };
-      int64_t rc = 0;
-      if (!sampling) {
-        rc = jitSession.run();
-      } else if (capture) {
-        rc = jitSession.sample(numShots_, emit, &stateAvailable, false,
-                               &terminalOutput);
-      } else {
-        rc = jitSession.sampleCounts(numShots_, outcomes, &stateAvailable);
+      auto rc = [&]() -> llvm::Expected<int64_t> {
+        if (!sampling) {
+          return jitSession.run();
+        }
+        if (capture) {
+          return jitSession.sample(numShots_, emit, &stateAvailable, false,
+                                   &terminalOutput);
+        }
+        return jitSession.sampleCounts(numShots_, outcomes, &stateAvailable);
+      }();
+      if (!rc) {
+        llvm::errs() << llvm::toString(rc.takeError()) << "\n";
+        return false;
       }
-      if (rc != 0) {
-        qdmi::diagnostics::error("QIR program returned exit code {}", rc);
+      if (*rc != 0) {
+        qdmi::diagnostics::error("QIR program returned exit code {0}", *rc);
         return false;
       }
       if (terminalOutput) {
         outputTemplate_.emplace(std::move(terminalOutput->text),
                                 std::move(terminalOutput->resultOffsets));
       }
-      for (const auto& [shot, count] : outcomes) {
-        counts_.emplace(std::string(shot.rbegin(), shot.rend()), count);
+      while (!outcomes.empty()) {
+        auto entry = outcomes.extract(outcomes.begin());
+        std::ranges::reverse(entry.key());
+        counts_.insert(std::move(entry));
       }
     } else {
-      std::mt19937_64 rng(seed_ ? *seed_ : qir::Runtime::generateRandomSeed());
-      std::vector<uint64_t> workerSeeds(workers);
-      for (size_t i = 1; i < workers; ++i) {
-        workerSeeds[i] = rng();
-      }
-      std::vector<std::string> parts(workers);
-      std::vector<std::string> records(workers);
-      std::vector<std::map<std::string, size_t>> counts(workers);
-      std::vector<std::future<int64_t>> tasks;
-      tasks.reserve(workers);
+      const auto streams = ::dd::makeShotStreams(
+          numShots_, streamCount,
+          seed_ ? *seed_ : ::qir::Runtime::generateRandomSeed());
+      struct StreamResult {
+        std::string shots;
+        std::string records;
+        llvm::StringMap<size_t> counts;
+        int64_t code = 0;
+      };
+      llvm::SmallVector<StreamResult, 8> results(streamCount);
       const bool shareCode = jitSession.canShareCompiledCode();
-      for (size_t i = 0; i < workers; ++i) {
-        tasks.push_back(std::async(std::launch::async, [&, i] {
-          llvm::raw_string_ostream localOutput(records[i]);
-          std::unique_ptr<qir::JitSession> peer;
-          std::unique_ptr<qir::Runtime> workerRuntime;
-          if (i != 0 && shareCode) {
-            workerRuntime = jitSession.makeWorkerRuntime(workerSeeds[i]);
-          } else if (i != 0) {
-            peer = std::make_unique<qir::JitSession>(
-                irBytes, "QDMI job", qir::Execution::Sampling, workerSeeds[i],
-                capture ? &localOutput : nullptr);
+      const auto run = [&](const size_t i) -> int64_t {
+        raw_string_ostream localOutput(results[i].records);
+        std::unique_ptr<::qir::JitSession> peer;
+        std::unique_ptr<::qir::Runtime> workerRuntime;
+        if (i != 0 && shareCode) {
+          auto createdRuntime = jitSession.makeWorkerRuntime(streams[i].seed);
+          if (!createdRuntime) {
+            qdmi::diagnostics::error(
+                "DDSIM program failed: {0}",
+                llvm::toString(createdRuntime.takeError()));
+            return int64_t{1};
           }
-          qir::Runtime* worker = &runtime;
-          if (workerRuntime) {
-            worker = workerRuntime.get();
-          } else if (peer) {
-            worker = &peer->runtime();
+          workerRuntime = std::move(*createdRuntime);
+        } else if (i != 0) {
+          auto createdPeer = ::qir::JitSession::create(
+              irBytes, "QDMI job", ::qir::Execution::Sampling, streams[i].seed,
+              capture ? &localOutput : nullptr, maxQubits_, profile);
+          if (!createdPeer) {
+            qdmi::diagnostics::error("DDSIM program failed: {0}",
+                                     llvm::toString(createdPeer.takeError()));
+            return int64_t{1};
           }
-          if (i != 0) {
-            if (capture) {
-              worker->setOstream(localOutput);
-            } else {
-              worker->disableOutput();
-            }
+          peer = std::move(*createdPeer);
+        }
+        ::qir::Runtime* worker = &runtime;
+        if (workerRuntime) {
+          worker = workerRuntime.get();
+        } else if (peer) {
+          worker = &peer->runtime();
+        }
+        if (i != 0) {
+          if (capture) {
+            worker->setOstream(localOutput);
+          } else {
+            worker->disableOutput();
           }
-          const size_t count = (numShots_ / workers) +
-                               static_cast<size_t>(i < numShots_ % workers);
-          const auto emit = [&](std::string_view shot) {
-            if (capture) {
-              appendShot(parts[i], shot);
-            } else {
-              ++counts[i][std::string(shot.rbegin(), shot.rend())];
-            }
-          };
-          return workerRuntime
-                     ? jitSession.sampleWithRuntime(*worker, count, emit, false)
-                     : (i == 0 ? jitSession : *peer)
-                           .sample(count, emit, nullptr, false);
-        }));
+        }
+        const size_t count = streams[i].shots;
+        const auto emit = [&](std::string_view shot) {
+          if (capture) {
+            appendShot(results[i].shots, shot);
+          } else {
+            ++results[i].counts[shot];
+          }
+        };
+        auto code = workerRuntime ? jitSession.sampleWithRuntime(*worker, count,
+                                                                 emit, false)
+                                  : (i == 0 ? jitSession : *peer)
+                                        .sample(count, emit, nullptr, false);
+        if (!code) {
+          qdmi::diagnostics::error("DDSIM program failed: {0}",
+                                   llvm::toString(code.takeError()));
+          return int64_t{1};
+        }
+        return *code;
+      };
+      const auto runWorker = [&](size_t index) {
+        for (size_t stream = index; stream < streamCount; stream += workers) {
+          results[stream].code = run(stream);
+        }
+      };
+      llvm::SmallVector<llvm::thread, 8> tasks;
+      for (size_t i = 1; i < workers; ++i) {
+        tasks.emplace_back(runWorker, i);
+      }
+      runWorker(0);
+      for (auto& task : tasks) {
+        task.join();
       }
       int64_t firstError = 0;
-      for (auto& task : tasks) {
-        const auto code = task.get();
-        if (firstError == 0 && code != 0) {
-          firstError = code;
+      for (const auto& result : results) {
+        if (firstError == 0 && result.code != 0) {
+          firstError = result.code;
         }
       }
       if (firstError != 0) {
-        qdmi::diagnostics::error("QIR program returned exit code {}",
+        qdmi::diagnostics::error("QIR program returned exit code {0}",
                                  firstError);
         return false;
       }
       size_t packedSize = 0;
-      for (const auto& part : parts) {
-        packedSize += part.size();
+      for (const auto& result : results) {
+        packedSize += result.shots.size();
       }
       shots_.reserve(packedSize);
-      for (const auto& part : parts) {
-        shots_ += part;
+      for (const auto& result : results) {
+        shots_ += result.shots;
       }
       if (output) {
-        for (size_t i = 1; i < workers; ++i) {
-          *output << records[i];
+        for (size_t i = 1; i < streamCount; ++i) {
+          *output << results[i].records;
         }
       }
-      for (const auto& part : counts) {
-        for (const auto& [shot, count] : part) {
-          counts_[shot] += count;
+      for (const auto& result : results) {
+        for (const auto& outcome : result.counts) {
+          const auto shot = outcome.getKey();
+          counts_[std::string(shot.rbegin(), shot.rend())] +=
+              outcome.getValue();
         }
       }
     }
     shotCount_ = capture ? numShots_ : 0;
     if (stateAvailable) {
       auto state = runtime.takeState();
-      dd_ = std::move(state.dd);
-      stateVecDD_ = state.edge;
+      if (!state) {
+        llvm::errs() << llvm::toString(state.takeError()) << "\n";
+        return false;
+      }
+      dd_ = std::move(state->dd);
+      stateVecDD_ = state->edge;
     }
     return true;
   }
 };
 
 qdmi::dd::WorkerResponse execute(const qdmi::dd::WorkerRequest& request,
-                                 llvm::raw_socket_stream& stream) {
+                                 const WorkerStream& stream) {
   qdmi::dd::WorkerResponse response;
   Execution execution{
       .stream_ = &stream,
@@ -302,15 +365,14 @@ qdmi::dd::WorkerResponse execute(const qdmi::dd::WorkerRequest& request,
       .captureQIROutput_ = request.captureOutput,
       .maxWorkers_ = static_cast<size_t>(request.maxWorkers),
       .automaticWorkers_ = request.automaticWorkers,
+      .maxQubits_ = request.maxQubits,
   };
   const bool qasm = request.format == QDMI_PROGRAM_FORMAT_QASM2 ||
                     request.format == QDMI_PROGRAM_FORMAT_QASM3;
-  try {
-    response.succeeded =
-        qasm ? execution.qasmProgram() : execution.qirProgram();
-  } catch (const std::exception& error) {
-    qdmi::diagnostics::error("DDSIM program failed: {}", error.what());
-  }
+  response.succeeded =
+      qasm ? execution.qasmProgram()
+           : execution.qirProgram(
+                 static_cast<QDMI_Program_Format>(request.format));
   if (response.succeeded) {
     response.shotCount = execution.shotCount_;
     response.shots = std::move(execution.shots_);
@@ -321,7 +383,7 @@ qdmi::dd::WorkerResponse execute(const qdmi::dd::WorkerRequest& request,
       const auto root = execution.stateVecDD_;
       response.qubits =
           root.isTerminal() ? 0 : static_cast<uint32_t>(root.p->v) + 1;
-      llvm::raw_string_ostream bytes(response.state.emplace());
+      raw_string_ostream bytes(response.state.emplace());
       dd::serialize(root, bytes, true);
     }
   }
@@ -329,21 +391,14 @@ qdmi::dd::WorkerResponse execute(const qdmi::dd::WorkerRequest& request,
 }
 } // namespace
 
-int main(int argc, char** argv) {
-  const llvm::InitLLVM init(argc, argv);
+int mqtCoreRunWorker(const char* endpoint) {
   llvm::sys::DisableSystemDialogsOnCrash();
-  if (argc != 2) {
-    return 1;
-  }
-  auto connection =
-      llvm::raw_socket_stream::createConnectedUnix(std::span(argv, 2)[1]);
+  auto connection = qdmi::dd::connectWorker(endpoint);
   if (!connection) {
     llvm::consumeError(connection.takeError());
     return 1;
   }
-  const qdmi::dd::WorkerStream ownedStream(connection->release());
-  auto& stream = *ownedStream;
-  stream.SetUnbuffered();
+  const auto& stream = *connection;
   while (true) {
     std::string bytes;
     if (!qdmi::dd::readFrame(stream, bytes) || bytes.empty()) {

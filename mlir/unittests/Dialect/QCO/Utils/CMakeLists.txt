@@ -11,6 +11,7 @@ add_executable(
   ${qco_utils_target}
   test_dd_functionality.cpp
   test_drivers.cpp
+  test_graph.cpp
   test_layout.cpp
   test_sorting.cpp
   test_unitary_matrix.cpp
@@ -26,5 +27,3 @@ target_link_libraries(
     MLIRQCOMatrix
     MLIRControlFlowDialect)
 mqt_mlir_configure_unittest_target(${qco_utils_target} REQUIRES_EH)
-
-gtest_discover_tests(${qco_utils_target} PROPERTIES LABELS mqt-mlir-unittests DISCOVERY_TIMEOUT 60)

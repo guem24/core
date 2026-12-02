@@ -19,6 +19,11 @@
 
 #include "llvm/ADT/STLExtras.h"
 
+#include <array>
+#include <cmath>
+#include <optional>
+#include <tuple>
+
 #define DIALECT_NAME_QCO "qco"
 
 //===----------------------------------------------------------------------===//
@@ -39,6 +44,25 @@
 //===----------------------------------------------------------------------===//
 
 namespace mlir::qco {
+
+/// Check whether a region captures a qubit or one-dimensional qubit container.
+///
+/// Includes uses in nested regions, but permits values defined in the scope.
+[[nodiscard]] bool hasLinearQubitCapture(Operation* operation);
+
+/// Require quantum values to enter regions through explicit block arguments.
+///
+/// Classical captures and quantum values defined within the scope are allowed.
+[[nodiscard]] LogicalResult verifyQubitScope(Operation* operation);
+
+/// Prevent implicit quantum captures while allowing classical captures.
+template <typename ConcreteType>
+class QubitScope : public OpTrait::TraitBase<ConcreteType, QubitScope> {
+public:
+  static LogicalResult verifyRegionTrait(Operation* operation) {
+    return verifyQubitScope(operation);
+  }
+};
 
 /// Trait for operations with a fixed number of target qubits and
 /// parameters
@@ -129,13 +153,31 @@ public:
     }
 
     [[nodiscard]] bool hasCompileTimeKnownUnitaryMatrix() {
-      if constexpr (P == 0) {
-        return true;
-      } else {
-        return llvm::all_of(this->getParameters(), [](Value param) {
-          return mlir::mqt::valueToDouble(param).has_value();
-        });
+      return P == 0 || getConstantParameters().has_value();
+    }
+
+    /// Compute the standard gate matrix when its parameters fold to finite
+    /// values.
+    [[nodiscard]] auto getUnitaryMatrix()
+      requires(P > 0)
+    {
+      const auto parameters = getConstantParameters();
+      return parameters ? std::optional{std::apply(ConcreteType::unitaryMatrix,
+                                                   *parameters)}
+                        : std::nullopt;
+    }
+
+  private:
+    [[nodiscard]] std::optional<std::array<double, P>> getConstantParameters() {
+      std::array<double, P> parameters{};
+      for (auto [i, operand] : llvm::enumerate(getParameters())) {
+        const auto value = mqt::valueToConstantDouble(operand);
+        if (!value || !std::isfinite(*value)) {
+          return std::nullopt;
+        }
+        parameters[i] = *value;
       }
+      return parameters;
     }
   };
 };

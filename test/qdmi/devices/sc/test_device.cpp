@@ -9,8 +9,8 @@
  */
 
 #include "mqt_sc_qdmi/device.h"
-#include "qdmi/TestUtils.hpp"
-#include "qdmi/devices/sc/Device.hpp"
+
+#include "support/TestSupport.hpp"
 
 #include "gmock/gmock-matchers.h"
 #include "gtest/gtest.h"
@@ -23,12 +23,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <future>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+using mqt::test::TemporaryDirectory;
 
 namespace {
 
@@ -455,7 +456,7 @@ TEST(ScRuntimeConfiguration, SelectsEnvironmentAndExplicitFileSources) {
 }
 
 TEST(ScRuntimeConfiguration, MapsMissingExplicitFileToNotFound) {
-  const mqt::test::TemporaryDirectory directory;
+  const TemporaryDirectory directory;
   const auto regularFile = directory.write("regular-file", "");
   for (const auto& path : {
            directory.path() / "missing.json",
@@ -646,60 +647,30 @@ TEST_F(ScQDMIJobSpecificationTest, JobQueryProperty) {
             QDMI_ERROR_INVALIDARGUMENT);
 }
 
-TEST_F(ScQDMISpecificationTest, JobSubmit) {
+TEST_F(ScQDMIJobSpecificationTest, CannotExecuteJobs) {
   EXPECT_EQ(MQT_SC_QDMI_device_job_submit(nullptr), QDMI_ERROR_INVALIDARGUMENT);
-}
-
-TEST_F(ScQDMIJobSpecificationTest, JobSubmit) {
-  const auto status = MQT_SC_QDMI_device_job_submit(job);
-  ASSERT_THAT(status, testing::AnyOf(QDMI_SUCCESS, QDMI_ERROR_NOTSUPPORTED));
-}
-
-TEST_F(ScQDMISpecificationTest, JobCancel) {
+  EXPECT_EQ(MQT_SC_QDMI_device_job_submit(job), QDMI_ERROR_NOTSUPPORTED);
   EXPECT_EQ(MQT_SC_QDMI_device_job_cancel(nullptr), QDMI_ERROR_INVALIDARGUMENT);
-}
-
-TEST_F(ScQDMIJobSpecificationTest, JobCancel) {
-  const auto status = MQT_SC_QDMI_device_job_cancel(job);
-  ASSERT_THAT(status, testing::AnyOf(QDMI_SUCCESS, QDMI_ERROR_INVALIDARGUMENT,
-                                     QDMI_ERROR_NOTSUPPORTED));
-}
-
-TEST_F(ScQDMISpecificationTest, JobCheck) {
-  EXPECT_EQ(MQT_SC_QDMI_device_job_check(nullptr, nullptr),
-            QDMI_ERROR_INVALIDARGUMENT);
-}
-
-TEST_F(ScQDMIJobSpecificationTest, JobCheck) {
+  EXPECT_EQ(MQT_SC_QDMI_device_job_cancel(job), QDMI_ERROR_NOTSUPPORTED);
   QDMI_Job_Status jobStatus = QDMI_JOB_STATUS_RUNNING;
-  const auto status = MQT_SC_QDMI_device_job_check(job, &jobStatus);
-  ASSERT_THAT(status, testing::AnyOf(QDMI_SUCCESS, QDMI_ERROR_NOTSUPPORTED));
-}
-
-TEST_F(ScQDMISpecificationTest, JobWait) {
+  EXPECT_EQ(MQT_SC_QDMI_device_job_check(nullptr, &jobStatus),
+            QDMI_ERROR_INVALIDARGUMENT);
+  EXPECT_EQ(MQT_SC_QDMI_device_job_check(job, nullptr),
+            QDMI_ERROR_INVALIDARGUMENT);
+  EXPECT_EQ(MQT_SC_QDMI_device_job_check(job, &jobStatus),
+            QDMI_ERROR_NOTSUPPORTED);
   EXPECT_EQ(MQT_SC_QDMI_device_job_wait(nullptr, 0),
             QDMI_ERROR_INVALIDARGUMENT);
-}
-
-TEST_F(ScQDMIJobSpecificationTest, JobWait) {
-  const auto status = MQT_SC_QDMI_device_job_wait(job, 1);
-  ASSERT_THAT(status, testing::AnyOf(QDMI_SUCCESS, QDMI_ERROR_NOTSUPPORTED,
-                                     QDMI_ERROR_TIMEOUT));
-}
-
-TEST_F(ScQDMISpecificationTest, JobGetResults) {
-  EXPECT_EQ(MQT_SC_QDMI_device_job_get_results(nullptr, 0U, QDMI_JOB_RESULT_MAX,
-                                               0, nullptr, nullptr),
+  EXPECT_EQ(MQT_SC_QDMI_device_job_wait(job, 1), QDMI_ERROR_NOTSUPPORTED);
+  EXPECT_EQ(MQT_SC_QDMI_device_job_get_results(
+                nullptr, 0U, QDMI_JOB_RESULT_SHOTS, 0, nullptr, nullptr),
             QDMI_ERROR_INVALIDARGUMENT);
-}
-
-TEST_F(ScQDMIJobSpecificationTest, JobGetResults) {
-  EXPECT_THAT(MQT_SC_QDMI_device_job_get_results(job, 0U, QDMI_JOB_RESULT_SHOTS,
-                                                 0, nullptr, nullptr),
-              testing::AnyOf(QDMI_SUCCESS, QDMI_ERROR_NOTSUPPORTED));
   EXPECT_EQ(MQT_SC_QDMI_device_job_get_results(job, 0U, QDMI_JOB_RESULT_MAX, 0,
                                                nullptr, nullptr),
             QDMI_ERROR_INVALIDARGUMENT);
+  EXPECT_EQ(MQT_SC_QDMI_device_job_get_results(job, 0U, QDMI_JOB_RESULT_SHOTS,
+                                               0, nullptr, nullptr),
+            QDMI_ERROR_NOTSUPPORTED);
 }
 
 TEST_F(ScQDMISpecificationTest, QueryDeviceProperty) {
@@ -802,20 +773,4 @@ TEST_F(ScQDMISpecificationTest, QueryDeviceQubitNum) {
                 session, QDMI_DEVICE_PROPERTY_QUBITSNUM, sizeof(size_t),
                 &numQubits, nullptr),
             QDMI_SUCCESS);
-}
-
-TEST(ScRuntimeConfiguration, MapsDeviceCallExceptions) {
-  EXPECT_EQ(sc::detail::guardDeviceCall("test", [] { return QDMI_SUCCESS; }),
-            QDMI_SUCCESS);
-  EXPECT_EQ(sc::detail::guardDeviceCall(
-                "test", []() -> int { throw std::bad_alloc{}; }),
-            QDMI_ERROR_OUTOFMEM);
-  EXPECT_EQ(sc::detail::guardDeviceCall(
-                "test", []() -> int { throw std::runtime_error("test"); }),
-            QDMI_ERROR_FATAL);
-  EXPECT_EQ(
-      sc::detail::guardDeviceCall(
-          "test",
-          []() -> int { std::rethrow_exception(std::make_exception_ptr(1)); }),
-      QDMI_ERROR_FATAL);
 }

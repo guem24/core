@@ -12,6 +12,7 @@
 #include "mqt/Dialect/QCO/Utils/Matrix.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
@@ -30,41 +31,20 @@ using namespace mlir::qco;
 
 namespace {
 
-/// Merge subsequent barriers on the same qubits into a single barrier.
+/// Drop an unlabeled barrier followed by another on the same qubits.
 struct MergeSubsequentBarrier final : OpRewritePattern<BarrierOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(BarrierOp op,
                                 PatternRewriter& rewriter) const override {
-    auto qubitsIn = op.getQubitsIn();
-
-    auto anythingToMerge = false;
-    SmallVector<Value> newQubitsOut(qubitsIn);
-
-    SmallVector<Value> newQubitsIn;
-    SmallVector<size_t> indicesToFill;
-
-    for (size_t i = 0; i < qubitsIn.size(); ++i) {
-      if (auto output = op.getQubitsOut()[i];
-          isa<BarrierOp>(*output.user_begin())) {
-        anythingToMerge = true;
-      } else {
-        newQubitsIn.push_back(qubitsIn[i]);
-        indicesToFill.push_back(i);
-      }
-    }
-
-    if (!anythingToMerge) {
+    if (op.getLabelAttr() || op.getQubitsOut().empty()) {
       return failure();
     }
-
-    auto newBarrier = BarrierOp::create(rewriter, op.getLoc(), newQubitsIn);
-
-    for (size_t i = 0; i < indicesToFill.size(); ++i) {
-      newQubitsOut[indicesToFill[i]] = newBarrier.getQubitsOut()[i];
+    auto next = dyn_cast<BarrierOp>(*op.getQubitsOut().front().user_begin());
+    if (!next || next.getQubitsIn() != op.getQubitsOut()) {
+      return failure();
     }
-
-    rewriter.replaceOp(op, newQubitsOut);
+    rewriter.replaceOp(op, op.getQubitsIn());
     return success();
   }
 };
@@ -96,13 +76,13 @@ Value BarrierOp::getOutputForInput(Value input) {
 }
 
 void BarrierOp::build(OpBuilder& odsBuilder, OperationState& odsState,
-                      ValueRange qubits) {
+                      ValueRange qubits, StringAttr label) {
   SmallVector<Type> resultTypes;
   resultTypes.reserve(qubits.size());
   for (auto qubit : qubits) {
     resultTypes.push_back(qubit.getType());
   }
-  build(odsBuilder, odsState, resultTypes, qubits);
+  build(odsBuilder, odsState, resultTypes, qubits, label);
 }
 
 void BarrierOp::getCanonicalizationPatterns(RewritePatternSet& results,

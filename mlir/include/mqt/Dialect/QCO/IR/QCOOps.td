@@ -96,12 +96,29 @@ def StaticOp : QCOOp<"static", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
-// Measurement and Reset Operations
+// Measurement, Delay, and Reset Operations
 //===----------------------------------------------------------------------===//
 
+class SingleQubitWireOp<string mnemonic, list<Trait> traits = []>
+    : QCOOp<mnemonic, !listconcat([WireOpInterface], traits)> {
+  let extraClassDeclaration = [{
+    Value getInputQubit(size_t i) { return getInputQubits()[i]; }
+    OperandRange getInputQubits() { return getOperation()->getOperands(); }
+    Value getOutputQubit(size_t i) { return getOutputQubits()[i]; }
+    ResultRange getOutputQubits() { return getOperation()->getResults().take_front(1); }
+    Value getInputForOutput(Value output) {
+      return output == getQubitOut() ? getQubitIn() : Value{};
+    }
+    Value getOutputForInput(Value input) {
+      return input == getQubitIn() ? getQubitOut() : Value{};
+    }
+  }];
+}
+
 def MeasureOp
-    : QCOOp<"measure", [Pure, DeclareOpInterfaceMethods<
-                                  OpAsmOpInterface, ["getAsmResultNames"]>]> {
+    : SingleQubitWireOp<
+          "measure", [Pure, DeclareOpInterfaceMethods<
+                                OpAsmOpInterface, ["getAsmResultNames"]>]> {
   let summary = "Measure a qubit in the computational basis";
   let description = [{
         Measures a qubit in the computational (Z) basis, collapsing the state
@@ -120,7 +137,24 @@ def MeasureOp
     }];
 }
 
-def ResetOp : QCOOp<"reset", [Idempotent, SameOperandsAndResultType, Pure]> {
+def DelayOp : SingleQubitWireOp<"delay", [SameOperandsAndResultType]> {
+  let summary = "Idle a qubit for a constant duration";
+  let description = [{
+    The result continues the input wire after the specified idle interval.
+    Gates on this wire must respect that interval. Independent wires can
+    progress concurrently. Clock ticks (`dt`) use an unsigned 64-bit integer.
+    SI durations use a finite, nonnegative floating-point value.
+  }];
+  let arguments = (ins Arg<QubitType, "the idle qubit", [MemWrite]>:$qubit_in,
+      AnyAttrOf<[UI64Attr, F64Attr]>:$duration, StrAttr:$unit);
+  let results = (outs QubitType:$qubit_out);
+  let assemblyFormat =
+      "$qubit_in $duration $unit attr-dict `:` type($qubit_in)";
+  let hasVerifier = 1;
+}
+
+def ResetOp : SingleQubitWireOp<"reset", [Idempotent, SameOperandsAndResultType,
+                                          Pure]> {
   let summary = "Reset a qubit to |0⟩ state";
   let description = [{
         Resets a qubit to the |0⟩ state, regardless of its current state,
@@ -141,6 +175,10 @@ def ResetOp : QCOOp<"reset", [Idempotent, SameOperandsAndResultType, Pure]> {
 //===----------------------------------------------------------------------===//
 // Traits
 //===----------------------------------------------------------------------===//
+
+def QubitScope : NativeOpTrait<"QubitScope"> {
+  let cppNamespace = "::mlir::qco";
+}
 
 class TargetAndParameterArityTrait<int T, int P>
     : ParamNativeOpTrait<"TargetAndParameterArityTrait",
@@ -182,14 +220,15 @@ def GPhaseOp
   let assemblyFormat = "`(` $theta `)` attr-dict";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "gphase"; }
         [[nodiscard]] static Matrix1x1 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix1x1> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "const std::variant<double, Value>&":$theta)>];
 
-  let hasCanonicalizer = 1;
   let hasVerifier = 1;
 }
 
@@ -213,8 +252,6 @@ def IdOp
         [[nodiscard]] static StringRef getBaseSymbol() { return "id"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasFolder = 1;
 }
 
 def XOp
@@ -234,11 +271,12 @@ def XOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "x"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def YOp
@@ -258,11 +296,12 @@ def YOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "y"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def ZOp
@@ -282,11 +321,12 @@ def ZOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "z"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def HOp
@@ -306,11 +346,12 @@ def HOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "h"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def SOp
@@ -330,11 +371,12 @@ def SOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "s"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def SdgOp : QCOOp<"sdg",
@@ -354,11 +396,12 @@ def SdgOp : QCOOp<"sdg",
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "sdg"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def TOp
@@ -378,11 +421,12 @@ def TOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "t"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def TdgOp : QCOOp<"tdg",
@@ -402,11 +446,12 @@ def TdgOp : QCOOp<"tdg",
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "tdg"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def SXOp
@@ -426,11 +471,12 @@ def SXOp
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "sx"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def SXdgOp : QCOOp<"sxdg", traits = [UnitaryOpInterface, OneTargetZeroParameter,
@@ -450,11 +496,12 @@ def SXdgOp : QCOOp<"sxdg", traits = [UnitaryOpInterface, OneTargetZeroParameter,
   let assemblyFormat = "$qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "sxdg"; }
         [[nodiscard]] static Matrix2x2 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def RXOp
@@ -475,16 +522,15 @@ def RXOp
   let assemblyFormat = "`(` $theta `)` $qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "rx"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def RYOp
@@ -505,16 +551,15 @@ def RYOp
   let assemblyFormat = "`(` $theta `)` $qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "ry"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def RZOp
@@ -535,16 +580,15 @@ def RZOp
   let assemblyFormat = "`(` $theta `)` $qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "rz"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def POp
@@ -565,16 +609,15 @@ def POp
   let assemblyFormat = "`(` $theta `)` $qubit_in attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "p"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def ROp
@@ -597,16 +640,16 @@ def ROp
                        "type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "r"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double theta, double phi);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$theta,
       "const std::variant<double, Value>&":$phi)>];
-
-  let hasCanonicalizer = 1;
 }
 
 def U2Op
@@ -629,16 +672,16 @@ def U2Op
                        "type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "u2"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double phi, double lambda);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$phi,
       "const std::variant<double, Value>&":$lambda)>];
-
-  let hasCanonicalizer = 1;
 }
 
 def UOp
@@ -662,18 +705,18 @@ def UOp
                        "attr-dict `:` type($qubit_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "u"; }
         [[nodiscard]] static Matrix2x2 unitaryMatrix(double theta, double phi,
                                                      double lambda);
-        [[nodiscard]] std::optional<Matrix2x2> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit_in,
       "const std::variant<double, Value>&":$theta,
       "const std::variant<double, Value>&":$phi,
       "const std::variant<double, Value>&":$lambda)>];
-
-  let hasCanonicalizer = 1;
 }
 
 def SWAPOp : QCOOp<"swap", traits = [UnitaryOpInterface, TwoTargetZeroParameter,
@@ -696,11 +739,12 @@ def SWAPOp : QCOOp<"swap", traits = [UnitaryOpInterface, TwoTargetZeroParameter,
       "type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "swap"; }
         [[nodiscard]] static Matrix4x4 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def iSWAPOp : QCOOp<"iswap", traits = [UnitaryOpInterface,
@@ -748,11 +792,12 @@ def DCXOp : QCOOp<"dcx",
       "type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "dcx"; }
         [[nodiscard]] static Matrix4x4 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def ECROp : QCOOp<"ecr",
@@ -775,11 +820,12 @@ def ECROp : QCOOp<"ecr",
       "type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "ecr"; }
         [[nodiscard]] static Matrix4x4 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def RXXOp
@@ -803,16 +849,15 @@ def RXXOp
       "`,` type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "rxx"; }
         [[nodiscard]] static Matrix4x4 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix4x4> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit0_in, "Value":$qubit1_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def RYYOp
@@ -836,16 +881,15 @@ def RYYOp
       "`,` type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "ryy"; }
         [[nodiscard]] static Matrix4x4 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix4x4> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit0_in, "Value":$qubit1_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def RZXOp
@@ -869,16 +913,15 @@ def RZXOp
       "`,` type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "rzx"; }
         [[nodiscard]] static Matrix4x4 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix4x4> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit0_in, "Value":$qubit1_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def RZZOp
@@ -902,16 +945,15 @@ def RZZOp
       "`,` type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "rzz"; }
         [[nodiscard]] static Matrix4x4 unitaryMatrix(double theta);
-        [[nodiscard]] std::optional<Matrix4x4> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit0_in, "Value":$qubit1_in,
       "const std::variant<double, Value>&":$theta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def XXPlusYYOp : QCOOp<"xx_plus_yy", traits = [UnitaryOpInterface,
@@ -935,17 +977,16 @@ def XXPlusYYOp : QCOOp<"xx_plus_yy", traits = [UnitaryOpInterface,
                        "attr-dict `:` type($qubit0_in) `,` type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "xx_plus_yy"; }
         [[nodiscard]] static Matrix4x4 unitaryMatrix(double theta, double beta);
-        [[nodiscard]] std::optional<Matrix4x4> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit0_in, "Value":$qubit1_in,
       "const std::variant<double, Value>&":$theta,
       "const std::variant<double, Value>&":$beta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def XXMinusYYOp : QCOOp<"xx_minus_yy", traits = [UnitaryOpInterface,
@@ -969,17 +1010,16 @@ def XXMinusYYOp : QCOOp<"xx_minus_yy", traits = [UnitaryOpInterface,
                        "attr-dict `:` type($qubit0_in) `,` type($qubit1_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "xx_minus_yy"; }
         [[nodiscard]] static Matrix4x4 unitaryMatrix(double theta, double beta);
-        [[nodiscard]] std::optional<Matrix4x4> getUnitaryMatrix();
     }];
 
   let builders = [OpBuilder<(ins "Value":$qubit0_in, "Value":$qubit1_in,
       "const std::variant<double, Value>&":$theta,
       "const std::variant<double, Value>&":$beta)>];
-
-  let hasFolder = 1;
-  let hasCanonicalizer = 1;
 }
 
 def RCCXOp : QCOOp<"rccx", traits = [UnitaryOpInterface,
@@ -1005,11 +1045,12 @@ def RCCXOp : QCOOp<"rccx", traits = [UnitaryOpInterface,
       "`,` type($qubit1_in) `,` type($qubit2_in)";
 
   let extraClassDeclaration = [{
+    /// Populate explicit quantum simplification patterns.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         [[nodiscard]] static StringRef getBaseSymbol() { return "rccx"; }
         [[nodiscard]] static Matrix8x8 getUnitaryMatrix();
     }];
-
-  let hasCanonicalizer = 1;
 }
 
 def UnitaryOp
@@ -1070,7 +1111,6 @@ def UnitaryOp
   let builders = [OpBuilder<(ins "ValueRange":$qubits,
       "ElementsAttr":$matrix)>];
 
-  let hasFolder = 1;
   let hasVerifier = 1;
 }
 
@@ -1090,8 +1130,8 @@ def BarrierOp
         ```
     }];
 
-  let arguments =
-      (ins Arg<Variadic<QubitType>, "the target qubits">:$qubits_in);
+  let arguments = (ins Arg<Variadic<QubitType>, "the target qubits">:$qubits_in,
+      OptionalAttr<StrAttr>:$label);
   let results = (outs Variadic<QubitType>:$qubits_out);
   let assemblyFormat = "$qubits_in attr-dict `:` type($qubits_in)";
 
@@ -1121,7 +1161,8 @@ def BarrierOp
         [[nodiscard]] DynamicMatrix getUnitaryMatrix();
     }];
 
-  let builders = [OpBuilder<(ins "ValueRange":$qubits)>];
+  let builders = [OpBuilder<(ins "ValueRange":$qubits,
+      CArg<"StringAttr", "{}">:$label)>];
 
   let hasCanonicalizer = 1;
   let hasVerifier = 1;
@@ -1238,7 +1279,7 @@ def YieldOp
 def CtrlOp
     : QCOOp<"ctrl",
             traits =
-                [UnitaryOpInterface, AttrSizedOperandSegments,
+                [UnitaryOpInterface, QubitScope, AttrSizedOperandSegments,
                  AttrSizedResultSegments,
                  RangedTypesMatchWith<"control qubit types match",
                                       "controls_in", "controls_out", "$_self">,
@@ -1287,6 +1328,13 @@ def CtrlOp
     }];
 
   let extraClassDeclaration = [{
+    /// Populate modifier lowering without combining adjacent gates.
+    static void getLoweringPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
+    /// Populate explicit quantum simplification patterns.
+    /// Adjacent control merging requires gate optimization patterns in the same driver.
+    static void getOptimizationPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
         size_t getNumBodyUnitaries();
         [[nodiscard]] UnitaryOpInterface getBodyUnitary(size_t i);
         size_t getNumQubits() { return getNumControls() + getNumTargets(); }
@@ -1331,7 +1379,7 @@ def CtrlOp
 }
 
 def InvOp
-    : QCOOp<"inv", traits = [UnitaryOpInterface,
+    : QCOOp<"inv", traits = [UnitaryOpInterface, QubitScope,
                              SingleBlockImplicitTerminator<"YieldOp">,
                              RecursivelySpeculatable, RecursiveMemoryEffects]> {
   let summary =
@@ -1369,6 +1417,10 @@ def InvOp
     }];
 
   let extraClassDeclaration = [{
+    /// Populate modifier lowering without combining adjacent gates.
+    static void getLoweringPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
+
         size_t getNumBodyUnitaries();
         [[nodiscard]] UnitaryOpInterface getBodyUnitary(size_t i);
         size_t getNumQubits() { return getNumTargets(); }
@@ -1411,7 +1463,7 @@ def InvOp
 
 def PowOp
     : QCOOp<"pow",
-            traits = [UnitaryOpInterface,
+            traits = [UnitaryOpInterface, QubitScope,
                       SingleBlockImplicitTerminator<"::mlir::qco::YieldOp">,
                       RecursivelySpeculatable, RecursiveMemoryEffects]> {
   let summary = "Raise a unitary operation to a power";
@@ -1455,6 +1507,10 @@ def PowOp
     }];
 
   let extraClassDeclaration = [{
+    /// Populate modifier lowering without combining adjacent gates.
+    static void getLoweringPatterns(::mlir::RewritePatternSet &patterns, ::mlir::MLIRContext *context);
+
+
         size_t getNumBodyUnitaries();
         [[nodiscard]] UnitaryOpInterface getBodyUnitary(size_t i);
         size_t getNumQubits() { return getNumTargets(); }
@@ -1531,9 +1587,10 @@ def IfOp
                                                   "getEntrySuccessorRegions",
                                                   "getEntrySuccessorOperands"]>,
                     DeclareOpInterfaceMethods<PromotableRegionOpInterface>,
-                    SingleBlock, SingleBlockImplicitTerminator<"YieldOp">,
+                    QubitScope, SingleBlock,
+                    SingleBlockImplicitTerminator<"YieldOp">,
                     RecursivelySpeculatable, RecursiveMemoryEffects,
-                    AttrSizedResultSegments]> {
+                    AttrSizedResultSegments, WireOpInterface]> {
 
   let summary = "If-then-else operation with classical and linear results";
   let description = [{
@@ -1544,6 +1601,8 @@ def IfOp
         classical SSA values. Classical results precede the linear results.
         The number and types of the linear results must match the input qubit
         and qtensor values.
+        Classical values may be captured from above; quantum values must enter
+        each branch through its block arguments or be defined within it.
 
         Example:
         ```mlir
@@ -1596,6 +1655,13 @@ def IfOp
            CArg<"function_ref<Value(Value)>", "nullptr">:$elseBuilder)>];
 
   let extraClassDeclaration = [{
+        Value getInputQubit(size_t i) { return getQubits()[i]; }
+        OperandRange getInputQubits() { return getQubits(); }
+        Value getOutputQubit(size_t i) { return getLinearResults()[i]; }
+        ResultRange getOutputQubits() { return getLinearResults(); }
+        Value getInputForOutput(Value output);
+        Value getOutputForInput(Value input);
+
         /// Return the then-block.
         Block *thenBlock() {
           return &getThenRegion().back();
@@ -1673,9 +1739,9 @@ def IndexSwitchOp
                                                   "getEntrySuccessorRegions",
                                                   "getEntrySuccessorOperands"]>,
                     DeclareOpInterfaceMethods<PromotableRegionOpInterface>,
-                    SingleBlockImplicitTerminator<"YieldOp">,
+                    QubitScope, SingleBlockImplicitTerminator<"YieldOp">,
                     RecursivelySpeculatable, RecursiveMemoryEffects,
-                    AttrSizedResultSegments]> {
+                    AttrSizedResultSegments, WireOpInterface]> {
 
   let summary =
       "Index-based switch operation with classical and linear results";
@@ -1687,6 +1753,8 @@ def IndexSwitchOp
         The operation may additionally return ordinary classical SSA values.
         Classical results precede the linear results. The number and types of
         the linear results must match the input qubit and qtensor values.
+        Classical values may be captured from above; quantum values must enter
+        each branch through its block arguments or be defined within it.
 
         The operation has one region for each case value plus a default region. Each region
         must terminate with a `qco.yield` operation that yields values matching the operation's
@@ -1753,6 +1821,13 @@ def IndexSwitchOp
            "function_ref<Value(Value)>":$defaultBuilder)>];
 
   let extraClassDeclaration = [{
+        Value getInputQubit(size_t i) { return getTargets()[i]; }
+        OperandRange getInputQubits() { return getTargets(); }
+        Value getOutputQubit(size_t i) { return getLinearResults()[i]; }
+        ResultRange getOutputQubits() { return getLinearResults(); }
+        Value getInputForOutput(Value output);
+        Value getOutputForInput(Value input);
+
         /// Return the number of case regions
         size_t getNumCases();
 

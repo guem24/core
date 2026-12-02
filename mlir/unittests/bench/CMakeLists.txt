@@ -29,24 +29,19 @@ add_executable(
 target_link_libraries(
   mqt-core-mlir-unittests-benchmark
   PRIVATE
-    GTest::gtest_main MQT::CoreBenchGenerate MLIRQCODDFunctionality MQT::CoreQIRJIT
-    MQT::CoreQIRRuntime)
+    MQTCoreTestSupport GTest::gtest_main MQT::CoreBenchGenerate MLIRQCODDFunctionality
+    MQT::CoreQIRJIT MQT::CoreQIRRuntime)
 
 target_include_directories(
   mqt-core-mlir-unittests-benchmark
   PRIVATE ${PROJECT_SOURCE_DIR}/mlir/bench/programs)
 
-mqt_mlir_configure_unittest_target(mqt-core-mlir-unittests-benchmark REQUIRES_EH)
-
-gtest_discover_tests(
-  mqt-core-mlir-unittests-benchmark
-  PROPERTIES LABELS mqt-mlir-unittests
-  DISCOVERY_TIMEOUT 60)
+mqt_mlir_configure_unittest_target(mqt-core-mlir-unittests-benchmark REQUIRES_EH SHARDS 4)
 
 add_test(
   NAME mqt-core-mlir-benchmark-cli
   COMMAND
-    ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:mqt-core-bench>"
+    ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:mqt-core>"
     "-DOUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-output-$<CONFIG>" -P
     "${CMAKE_CURRENT_SOURCE_DIR}/test_benchmark_cli.cmake")
 set_tests_properties(mqt-core-mlir-benchmark-cli PROPERTIES LABELS mqt-mlir-unittests)

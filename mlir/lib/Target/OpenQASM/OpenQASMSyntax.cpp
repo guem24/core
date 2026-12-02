@@ -170,6 +170,11 @@ LogicalResult SyntaxBuilder::reset(SMLoc location, const Operand& operand) {
   return success();
 }
 
+LogicalResult SyntaxBuilder::delay(SMLoc location, SyntaxDelay delay) {
+  std::ignore = addStatement(location, delay);
+  return success();
+}
+
 LogicalResult SyntaxBuilder::barrier(SMLoc location,
                                      ArrayRef<Operand> operands) {
   std::ignore =
@@ -184,8 +189,10 @@ LogicalResult SyntaxBuilder::gateCall(const GateCall& call) {
 
 LogicalResult SyntaxBuilder::gateDefinition(
     SMLoc location, StringRef identifier, ArrayRef<StringRef> parameters,
-    ArrayRef<StringRef> qubits, function_ref<LogicalResult()> continuation) {
+    ArrayRef<StringRef> qubits, function_ref<LogicalResult()> continuation,
+    bool opaque) {
   SyntaxGateDefinition definition{
+      .opaque = opaque,
       .identifier = identifier,
       .parameters = parameters.vec(),
       .qubits = qubits.vec(),

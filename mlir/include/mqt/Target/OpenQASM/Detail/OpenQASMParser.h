@@ -18,15 +18,20 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/SMLoc.h"
+#include "llvm/Support/SaveAndRestore.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -146,12 +151,13 @@ private:
     case TokenKind::Gate:
       return parseGateStatement();
     case TokenKind::Opaque:
-      return sink.error(current().loc,
-                        "opaque gate declarations are not supported");
+      return parseGateStatement(/*opaque=*/true);
     case TokenKind::Barrier:
       return parseBarrier();
     case TokenKind::Reset:
       return parseReset();
+    case TokenKind::Delay:
+      return parseDelay();
     case TokenKind::Measure:
       return parseMeasure();
     case TokenKind::If:
@@ -875,6 +881,63 @@ private:
     return sink.reset(loc, *operand);
   }
 
+  [[nodiscard]] LogicalResult parseDelay() {
+    const auto loc = current().loc;
+    advance(); // delay
+    if (failed(expect(TokenKind::LBracket))) {
+      return failure();
+    }
+    const auto& amount = current();
+    const bool integer = amount.kind == TokenKind::IntegerLiteral;
+    auto unit = peek().identifier;
+    if (unit == "µs") {
+      unit = "us";
+    }
+    if ((!integer && amount.kind != TokenKind::FloatLiteral) ||
+        (unit != "dt" && unit != "ns" && unit != "us" && unit != "ms" &&
+         unit != "s") ||
+        (integer &&
+         amount.spelling.find_first_not_of("0123456789_") != StringRef::npos) ||
+        !std::all_of(amount.spelling.end(), peek().loc.getPointer(),
+                     [](char ch) { return ch == ' ' || ch == '\t'; })) {
+      return sink.error(amount.loc,
+                        "expected a literal delay duration with a time unit");
+    }
+    SyntaxDelay delay{.unit = unit};
+    if (unit == "dt") {
+      const auto ticks = amount.exactUnsignedValue();
+      if (!ticks) {
+        return sink.error(
+            amount.loc,
+            "delay in dt requires an unsigned 64-bit integer value");
+      }
+      delay.duration = *ticks;
+    } else if (amount.wideInteger) {
+      llvm::SmallString<32> digits;
+      llvm::copy_if(amount.spelling, std::back_inserter(digits),
+                    [](char ch) { return ch != '_'; });
+      double value = 0;
+      if (StringRef(digits).getAsDouble(value) || !std::isfinite(value)) {
+        return sink.error(amount.loc, "delay duration is too large");
+      }
+      delay.duration = value;
+    } else {
+      delay.duration =
+          integer ? static_cast<double>(amount.intValue) : amount.floatValue;
+    }
+    advance(); // amount
+    advance(); // unit
+    if (failed(expect(TokenKind::RBracket))) {
+      return failure();
+    }
+    auto operand = parseGateOperand();
+    if (failed(operand) || failed(expect(TokenKind::Semicolon))) {
+      return failure();
+    }
+    delay.operand = *operand;
+    return sink.delay(loc, delay);
+  }
+
   //===--- Barrier ------------------------------------------------------===//
 
   [[nodiscard]] LogicalResult parseBarrier() {
@@ -898,9 +961,9 @@ private:
 
   //===--- Gate definitions and calls -----------------------------------===//
 
-  [[nodiscard]] LogicalResult parseGateStatement() {
+  [[nodiscard]] LogicalResult parseGateStatement(bool opaque = false) {
     const auto loc = current().loc;
-    advance(); // gate
+    advance(); // gate or opaque
     if (current().kind != TokenKind::Identifier) {
       return expectedIdentifier("expected gate name");
     }
@@ -925,11 +988,16 @@ private:
     if (failed(parseIdentifierList(targets))) {
       return failure();
     }
+    if (opaque) {
+      return sink.gateDefinition(
+          loc, id, parameters, targets,
+          [this] { return expect(TokenKind::Semicolon); },
+          /*opaque=*/true);
+    }
     if (current().kind != TokenKind::LBrace) {
       return sink.error(current().loc,
                         "expected '{' to begin gate definition body");
     }
-
     return sink.gateDefinition(loc, id, parameters, targets,
                                [this] { return parseBlock(); });
   }
@@ -994,6 +1062,9 @@ private:
 
     // Parse parameters
     if (current().kind == TokenKind::LParen) {
+      // OpenQASM 2 gate parameters use real arithmetic for integer literals.
+      llvm::SaveAndRestore parameterGuard(realGateParameters,
+                                          sink.isOpenQASM2());
       advance();
       while (current().kind != TokenKind::RParen) {
         auto parameter = parseExpression();
@@ -1426,7 +1497,7 @@ private:
       return failure();
     }
     SyntaxExpressionId result = *lhs;
-    while (current().kind == TokenKind::Caret) {
+    while (!sink.isOpenQASM2() && current().kind == TokenKind::Caret) {
       const auto loc = current().loc;
       advance();
       auto rhs = parseBitwiseAnd();
@@ -1613,7 +1684,9 @@ private:
 
   [[nodiscard]] FailureOr<SyntaxExpressionId> parsePower() {
     auto lhs = parsePrimary();
-    if (failed(lhs) || current().kind != TokenKind::DoubleAsterisk) {
+    if (failed(lhs) ||
+        (current().kind != TokenKind::DoubleAsterisk &&
+         !(sink.isOpenQASM2() && current().kind == TokenKind::Caret))) {
       return lhs;
     }
     const auto loc = current().loc;
@@ -1659,6 +1732,14 @@ private:
         expr.wideInteger = current().stringValue;
       }
       advance();
+      if (realGateParameters) {
+        const auto integer = sink.addExpression(expr);
+        return sink.addExpression({
+            .kind = Expr::Kind::FloatCast,
+            .location = expr.location,
+            .rhs = integer,
+        });
+      }
       return sink.addExpression(expr);
     case TokenKind::Bool:
     case TokenKind::Bit:
@@ -1695,7 +1776,9 @@ private:
     }
     case TokenKind::Identifier: {
       if (peek().kind == TokenKind::LParen) {
-        const auto kind = getMathFunctionKind(current().identifier);
+        const auto name = current().identifier;
+        const auto kind = getMathFunctionKind(
+            sink.isOpenQASM2() && name == "ln" ? "log" : name);
         if (!kind) {
           return sink.error(current().loc, Twine("unknown function '") +
                                                current().identifier + "'");
@@ -1789,6 +1872,7 @@ private:
   SyntaxBuilder& sink;
   Token currentToken;
   Token nextToken;
+  bool realGateParameters = false;
   size_t blockDepth = 0;
   size_t recursiveExpressionDepth = 0;
 };

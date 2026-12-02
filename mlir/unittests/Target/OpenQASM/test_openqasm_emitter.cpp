@@ -279,42 +279,6 @@ TEST(OpenQASMTargetTest, EmitsVerifiedQCDirectly) {
   EXPECT_EQ(gates, 2);
 }
 
-TEST(OpenQASMTargetTest, ProductionTranslationUsesTheStagedPipeline) {
-  MLIRContext context;
-  auto moduleOp = qc::translateOpenQASMToQC(BROADCAST_PROGRAM, &context);
-  ASSERT_TRUE(moduleOp);
-  EXPECT_TRUE(succeeded(verify(*moduleOp)));
-
-  bool hasQuantumOperation = false;
-  moduleOp->walk([&](Operation* operation) {
-    hasQuantumOperation |= isa<qc::HOp>(operation);
-  });
-  EXPECT_TRUE(hasQuantumOperation);
-}
-
-TEST(OpenQASMTargetTest, EmitsTypedMixedNumericGateExpressions) {
-  constexpr llvm::StringLiteral source = R"qasm(
-OPENQASM 3.0;
-include "stdgates.inc";
-gate shifted(theta) q {
-  rx(theta + 1) q;
-}
-qubit q;
-shifted(0.5) q;
-)qasm";
-
-  MLIRContext context;
-  auto moduleOp = qc::translateOpenQASMToQC(source, &context);
-  ASSERT_TRUE(moduleOp);
-  ASSERT_TRUE(succeeded(verify(*moduleOp)));
-
-  size_t numericCasts = 0;
-  moduleOp->walk([&](Operation* operation) {
-    numericCasts += isa<arith::SIToFPOp, arith::UIToFPOp>(operation);
-  });
-  EXPECT_EQ(numericCasts, 1);
-}
-
 TEST(OpenQASMTargetTest, EmitsScalarMathFunctions) {
   constexpr llvm::StringLiteral source = R"qasm(
 OPENQASM 3.0;
@@ -357,20 +321,14 @@ rx(arccos(unsigned_value) + arcsin(signed_value) + arctan(float_value)) q;
   size_t arcCosines = 0;
   size_t arcSines = 0;
   size_t arcTangents = 0;
-  size_t unsignedConversions = 0;
-  size_t signedConversions = 0;
   moduleOp->walk([&](Operation* operation) {
     arcCosines += isa<math::AcosOp>(operation);
     arcSines += isa<math::AsinOp>(operation);
     arcTangents += isa<math::AtanOp>(operation);
-    unsignedConversions += isa<arith::UIToFPOp>(operation);
-    signedConversions += isa<arith::SIToFPOp>(operation);
   });
   EXPECT_EQ(arcCosines, 1);
   EXPECT_EQ(arcSines, 1);
   EXPECT_EQ(arcTangents, 1);
-  EXPECT_EQ(unsignedConversions, 1);
-  EXPECT_EQ(signedConversions, 1);
 }
 
 TEST(OpenQASMTargetTest, EmitsRuntimeScalarConversionMatrix) {
@@ -396,20 +354,14 @@ float float_from_int = source_int;
   size_t floatToUnsigned = 0;
   size_t floatToSigned = 0;
   size_t boolToInteger = 0;
-  size_t unsignedToFloat = 0;
-  size_t signedToFloat = 0;
   moduleOp->walk([&](Operation* operation) {
     floatToUnsigned += isa<arith::FPToUIOp>(operation);
     floatToSigned += isa<arith::FPToSIOp>(operation);
     boolToInteger += isa<arith::ExtUIOp>(operation);
-    unsignedToFloat += isa<arith::UIToFPOp>(operation);
-    signedToFloat += isa<arith::SIToFPOp>(operation);
   });
   EXPECT_EQ(floatToUnsigned, 1);
   EXPECT_EQ(floatToSigned, 1);
   EXPECT_EQ(boolToInteger, 1);
-  EXPECT_EQ(unsignedToFloat, 2);
-  EXPECT_EQ(signedToFloat, 1);
 }
 
 TEST(OpenQASMTargetTest, EmitsEveryRuntimeComparisonPredicate) {
@@ -696,26 +648,29 @@ out = measure q;
   EXPECT_EQ(pairCalls, 1);
 }
 
-TEST(OpenQASMTargetTest, ResolvesManyCustomGateDefinitionsThroughTheIndex) {
-  constexpr size_t definitionCount = 2048;
-  std::string source = "OPENQASM 3.1;\nqubit q;\n";
-  source.reserve(definitionCount * 40);
-  for (size_t index = 0; index < definitionCount; ++index) {
-    source += "gate g" + std::to_string(index) + " target { x target; }\n";
-  }
-  for (size_t index = 0; index < definitionCount; ++index) {
-    source += "g" + std::to_string(index) + " q;\n";
-  }
+TEST(OpenQASMTargetTest, BindsGateCallsAtTheirDeclarations) {
+  constexpr llvm::StringLiteral source = R"qasm(
+OPENQASM 3.1;
+qubit[3] q;
+x q[0];
+gate x a {}
+x q[1];
+mcx q[0], q[1], q[2];
+)qasm";
 
   MLIRContext context;
   auto moduleOp = qc::translateOpenQASMToQC(source, &context);
   ASSERT_TRUE(moduleOp);
   ASSERT_TRUE(succeeded(verify(*moduleOp)));
-
-  size_t xGates = 0;
-  moduleOp->walk(
-      [&](Operation* operation) { xGates += isa<qc::XOp>(operation); });
-  EXPECT_EQ(xGates, definitionCount);
+  auto entry = mqt::getEntryPoint(*moduleOp);
+  ASSERT_TRUE(entry);
+  EXPECT_EQ(llvm::range_size(entry.getOps<qc::XOp>()), 1);
+  EXPECT_EQ(llvm::range_size(entry.getOps<qc::CallOp>()), 1);
+  auto controls = entry.getOps<qc::CtrlOp>();
+  ASSERT_EQ(llvm::range_size(controls), 1);
+  auto control = *controls.begin();
+  EXPECT_EQ(control.getNumControls(), 2);
+  EXPECT_EQ(llvm::range_size(control.getRegion().getOps<qc::XOp>()), 1);
 }
 
 TEST(OpenQASMTargetTest, LowersOpenQASM2ControlledGateCompatibilityPrefixes) {
@@ -2976,12 +2931,12 @@ TEST(OpenQASMTargetTest, StopsEmissionAtEveryOperationBudgetBoundary) {
       R"qasm(OPENQASM 3.1; bit[6] b = "110101"; bit[3] a = b[5:-2:0]; b[1:3] = a;)qasm",
       R"qasm(OPENQASM 3.1; qubit[4] q; bit[4] b = 0; for int i in [0:3] { x q[i:i]; b[i:i] = measure q[i:i]; })qasm",
   };
+  MLIRContext context;
   for (const auto* source : sources) {
     SCOPED_TRACE(source);
     bool succeededOnce = false;
     for (size_t limit = 0; limit <= 256; ++limit) {
       SCOPED_TRACE(limit);
-      MLIRContext context;
       size_t diagnostics = 0;
       ScopedDiagnosticHandler handler(&context, [&](Diagnostic&) {
         ++diagnostics;

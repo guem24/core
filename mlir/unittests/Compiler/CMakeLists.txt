@@ -8,13 +8,17 @@
 
 add_executable(
   mqt-core-mlir-unittests-compiler
+  test_cleanup.cpp
   test_compiler_pipeline.cpp
   test_compiler_qdmi_adapter.cpp
   test_compiler_target.cpp
   test_iqm_json_pipeline.cpp
   test_parameter_binding.cpp
-  test_program_inspection.cpp)
-set_target_properties(mqt-core-mlir-unittests-compiler PROPERTIES UNITY_BUILD OFF)
+  test_program_inspection.cpp
+  test_resonator_routing.cpp)
+set_target_properties(
+  mqt-core-mlir-unittests-compiler
+  PROPERTIES UNITY_BUILD OFF RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 target_include_directories(
   mqt-core-mlir-unittests-compiler
   PRIVATE ${PROJECT_SOURCE_DIR}/src/qdmi/driver)
@@ -22,6 +26,7 @@ target_include_directories(
 target_link_libraries(
   mqt-core-mlir-unittests-compiler
   PRIVATE
+    MQTCoreTestSupport
     GTest::gtest_main
     MQT::CoreQIRJIT
     MLIRExactUnitaryTest
@@ -46,12 +51,6 @@ target_compile_definitions(
   PRIVATE MQT_CORE_MLIR_SC_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Inputs")
 target_link_libraries(mqt-core-mlir-unittests-compiler PRIVATE LLVMSupport)
 
-mqt_mlir_configure_unittest_target(mqt-core-mlir-unittests-compiler REQUIRES_EH)
+mqt_mlir_configure_unittest_target(mqt-core-mlir-unittests-compiler REQUIRES_EH SHARDS 4)
 
-gtest_discover_tests(
-  mqt-core-mlir-unittests-compiler
-  NO_PRETTY_VALUES
-  PROPERTIES LABELS mqt-mlir-unittests
-  DISCOVERY_TIMEOUT 60)
-
-add_subdirectory(mqt-cc)
+add_subdirectory(compile)

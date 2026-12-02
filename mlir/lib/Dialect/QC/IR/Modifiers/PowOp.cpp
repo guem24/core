@@ -75,35 +75,6 @@ static void replaceWithPhaseGate(double angle, PowOp op, Value target,
 
 namespace {
 
-/// pow(1.0) { U } → U
-struct InlinePow1 final : OpRewritePattern<PowOp> {
-  using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(PowOp op,
-                                PatternRewriter& rewriter) const override {
-    const auto exponent = op.getExponentValue();
-    if (!exponent ||
-        std::abs(*exponent - 1.0) > PARAMETER_COMPARISON_TOLERANCE) {
-      return failure();
-    }
-    mqt::inlineModifierBody(op, *op.getBody(), op.getQubits(), rewriter);
-    return success();
-  }
-};
-
-/// pow(0.0) { U } → identity (no-op)
-struct ErasePow0 final : OpRewritePattern<PowOp> {
-  using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(PowOp op,
-                                PatternRewriter& rewriter) const override {
-    const auto exponent = op.getExponentValue();
-    if (!exponent || std::abs(*exponent) > PARAMETER_COMPARISON_TOLERANCE) {
-      return failure();
-    }
-    rewriter.eraseOp(op);
-    return success();
-  }
-};
-
 /// pow(p) with p < 0 → pow(-p) { inv(q) { U } }
 struct NegPowToInvPow final : OpRewritePattern<PowOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -227,8 +198,8 @@ struct MoveCtrlOutsidePow final : OpRewritePattern<PowOp> {
 
 /// Fold pow(r) around gates into simpler operations.
 ///
-/// - Rotation gates: multiply a constant angle by an integer exponent when
-///   the product meets the constant-angle rounding bound
+/// - Scale constant rotation angles when the exponent is integral or the
+///   gate's eigenphases lie in (−π, π)
 /// - Phase/diagonal gates: named gate if angle matches, else `P` gate,
 ///   e.g., `pow(r) { s } → s/sdg/t/tdg/z` or `p(r*π/2)`
 /// - Hermitian gates (integer exponent): even → erase, odd → gate
@@ -270,17 +241,15 @@ struct FoldPowIntoGate final : OpRewritePattern<PowOp> {
       }
     }
 
-    // Scaling a gate parameter represents a principal matrix power only for an
-    // integral exponent unless the parameter is known to remain within the
-    // principal branch. Keep arbitrary parameters inside fractional powers.
     std::optional<double> scaledParameter;
     if (isa<GPhaseOp, RXOp, RYOp, RZOp, POp, ROp, RXXOp, RYYOp, RZXOp, RZZOp,
             XXPlusYYOp, XXMinusYYOp>(innerOp)) {
-      if (!mqt::isIntegerExponent(r)) {
-        return failure();
-      }
       const auto parameter = valueToDouble(inner.getParameter(0));
-      if (!parameter) {
+      // Phase gates have eigenphase θ. Rotations have eigenphases ±θ/2.
+      const double limit = isa<GPhaseOp, POp>(innerOp) ? std::numbers::pi
+                                                       : 2.0 * std::numbers::pi;
+      if (!parameter ||
+          (std::abs(*parameter) >= limit && !mqt::isIntegerExponent(r))) {
         return failure();
       }
       scaledParameter = scaleConstantAngle(*parameter, r);
@@ -492,9 +461,13 @@ struct FoldPowIntoGate final : OpRewritePattern<PowOp> {
         // pow(r) { barrier } → barrier
         .Case([&](BarrierOp gate) {
           rewriter.replaceOpWithNewOp<BarrierOp>(
-              op, llvm::map_to_vector(gate.getTargets(), [&](Value qubit) {
-                return mqt::getValueFromBlockArgument(qubit, op.getQubits());
-              }));
+              op,
+              llvm::map_to_vector(gate.getTargets(),
+                                  [&](Value qubit) {
+                                    return mqt::getValueFromBlockArgument(
+                                        qubit, op.getQubits());
+                                  }),
+              gate.getLabelAttr());
           return success();
         })
         .Default([](auto*) -> LogicalResult {
@@ -591,9 +564,16 @@ LogicalResult PowOp::verify() {
   return detail::verifyModifierBody(getOperation(), *getBody());
 }
 
+void PowOp::getLoweringPatterns(RewritePatternSet& results,
+                                MLIRContext* context) {
+  results.add(mqt::foldTrivialPower<UnitaryOpInterface, PowOp>);
+  results
+      .add<FoldPowIntoGate, MergeNestedPow, MoveCtrlOutsidePow, NegPowToInvPow>(
+          context);
+  getCanonicalizationPatterns(results, context);
+}
+
 void PowOp::getCanonicalizationPatterns(RewritePatternSet& results,
                                         MLIRContext* context) {
-  results.add<InlinePow1, ErasePow0, FoldPowIntoGate, MergeNestedPow,
-              MoveCtrlOutsidePow, NegPowToInvPow, EraseEmptyPow,
-              DropUnusedPowQubits>(context);
+  results.add<EraseEmptyPow, DropUnusedPowQubits>(context);
 }

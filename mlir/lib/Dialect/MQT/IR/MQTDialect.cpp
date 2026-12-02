@@ -19,7 +19,7 @@
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
 #include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
-#include "mqt/Dialect/QCO/Utils/FunctionUtils.h"
+#include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QTensor/IR/QTensorOps.h"
 #include "mqt/Support/RandomSeed.h"
 
@@ -36,7 +36,6 @@
 #include "mlir/IR/DialectImplementation.h" // IWYU pragma: keep
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/Operation.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Verifier.h"
@@ -151,40 +150,6 @@ verifyEntryPoint(Operation* operation, const NamedAttribute attribute) {
   return verifyQuantumAllocations(moduleOp);
 }
 
-template <typename CallOp>
-[[nodiscard]] static LogicalResult
-verifyNoUnitaryRecursion(func::FuncOp function) {
-  // A cycle of unitary calls passes local body checks without any control flow.
-  DenseSet<Operation*> visited;
-  SmallVector<func::FuncOp> worklist{function};
-  while (!worklist.empty()) {
-    auto current = worklist.pop_back_val();
-    if (!visited.insert(current).second) {
-      continue;
-    }
-    WalkResult result = current.walk([&](CallOp call) {
-      if (failed(verify(call))) {
-        return WalkResult::interrupt();
-      }
-      auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-          call, call.getCalleeAttr());
-      if (!callee) {
-        return WalkResult::advance();
-      }
-      if (callee == function) {
-        function.emitError("unitary function must not be recursive");
-        return WalkResult::interrupt();
-      }
-      worklist.emplace_back(callee);
-      return WalkResult::advance();
-    });
-    if (result.wasInterrupted()) {
-      return failure();
-    }
-  }
-  return success();
-}
-
 [[nodiscard]] static LogicalResult verifyQCUnitaryBody(func::FuncOp function) {
   bool valid = true;
   function.walk([&](Operation* nested) {
@@ -213,7 +178,7 @@ verifyNoUnitaryRecursion(func::FuncOp function) {
            << "unitary QC function body contains an unsupported operation";
   }
 
-  return verifyNoUnitaryRecursion<qc::CallOp>(function);
+  return success();
 }
 
 [[nodiscard]] static LogicalResult verifyQCOUnitaryBody(func::FuncOp function) {
@@ -242,10 +207,7 @@ verifyNoUnitaryRecursion(func::FuncOp function) {
   }
 
   DenseMap<Value, Value> origins;
-  if (failed(qco::collectWireOrigins(function, origins))) {
-    return failure();
-  }
-  return verifyNoUnitaryRecursion<qco::CallOp>(function);
+  return qco::collectWireOrigins(function, origins);
 }
 
 [[nodiscard]] static LogicalResult
@@ -437,21 +399,26 @@ verifyRegisterName(Operation* operation, const NamedAttribute attribute) {
            << "' requires an allocation in a function entry block";
   }
 
-  const auto name = cast<StringAttr>(attribute.getValue());
-  for (unsigned index = 0; index < function.getNumArguments(); ++index) {
-    if (function.getArgAttrOfType<StringAttr>(
-            index, MQTDialect::InputNameAttrHelper::getNameStr()) == name) {
-      return operation->emitError()
-             << "duplicate program name '" << name.getValue() << "'";
+  // Only the first named register checks uniqueness across the entry block.
+  const auto registerName = attribute.getName();
+  for (auto* prev = operation->getPrevNode(); prev != nullptr;
+       prev = prev->getPrevNode()) {
+    if (prev->hasAttr(registerName)) {
+      return success();
     }
   }
-  for (Operation& candidate : function.getFunctionBody().front()) {
-    if (&candidate == operation) {
-      continue;
+  DenseSet<StringAttr> names;
+  for (unsigned index = 0; index < function.getNumArguments(); ++index) {
+    if (auto input = function.getArgAttrOfType<StringAttr>(
+            index, MQTDialect::InputNameAttrHelper::getNameStr())) {
+      names.insert(input);
     }
-    if (candidate.getAttrOfType<StringAttr>(
-            MQTDialect::RegisterNameAttrHelper::getNameStr()) == name) {
-      return operation->emitError()
+  }
+  for (auto* candidate = operation; candidate != nullptr;
+       candidate = candidate->getNextNode()) {
+    if (auto name = candidate->getAttrOfType<StringAttr>(registerName);
+        name && !names.insert(name).second) {
+      return candidate->emitError()
              << "duplicate program name '" << name.getValue() << "'";
     }
   }
@@ -474,8 +441,9 @@ MQTDialect::verifyOperationAttribute(Operation* operation,
     auto count = dyn_cast<IntegerAttr>(attribute.getValue());
     if (!isa<ModuleOp>(operation) || !count ||
         !count.getType().isSignlessInteger(64) || count.getInt() < 0) {
-      return operation->emitError(
-          "source qubit count requires a nonnegative i64 on a module");
+      return operation->emitError()
+             << attribute.getName()
+             << " requires a nonnegative i64 on a module";
     }
     return success();
   }
@@ -491,11 +459,17 @@ MQTDialect::verifyOperationAttribute(Operation* operation,
       return operation->emitError("source qubit indices require one i64 entry "
                                   "per fixed allocation slot");
     }
+    auto moduleOp = operation->getParentOfType<ModuleOp>();
+    auto count =
+        moduleOp ? moduleOp->getAttrOfType<IntegerAttr>(kSourceQubitCountAttr)
+                 : IntegerAttr{};
     llvm::SmallDenseSet<int64_t> seen;
     for (auto index : indices.asArrayRef()) {
-      if (index < 0 || !seen.insert(index).second) {
+      if (index < 0 || (count && index >= count.getInt()) ||
+          !seen.insert(index).second) {
         return operation->emitError(
-            "source qubit indices must be distinct and nonnegative");
+            "source qubit indices must be distinct, nonnegative, and smaller "
+            "than the module's source count");
       }
     }
     return success();
@@ -507,7 +481,8 @@ MQTDialect::verifyOperationAttribute(Operation* operation,
     return success(succeeded(QubitLayout::fromAttr(
         attribute.getValue(), [&] { return operation->emitError(); })));
   }
-  if (attribute.getName() == TargetEnvAttr::name) {
+  if (attribute.getName() == TargetEnvAttr::name ||
+      attribute.getName() == ORIGINAL_TARGET_ENV_ATTR) {
     if (!isa<ModuleOp>(operation)) {
       return operation->emitError()
              << "attribute '" << attribute.getName().getValue()
@@ -595,8 +570,8 @@ LogicalResult MQTDialect::verifyRegionArgAttribute(
 
   // The first named input owns cross-argument checks. Register-name
   // verification owns collisions between inputs and registers.
-  for (unsigned index = 0; index < argIndex; ++index) {
-    if (function.getArgAttr(index, attributeName)) {
+  for (unsigned index = argIndex; index > 0; --index) {
+    if (function.getArgAttr(index - 1, attributeName)) {
       return success();
     }
   }

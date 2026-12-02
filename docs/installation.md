@@ -76,19 +76,144 @@ This prints the installed package version.
 
 ## Build performance
 
-Release wheels use portable CPU settings and the assertion-free LLVM/MLIR 23.1.2
-SDK. Linux wheels target manylinux_2_28 and use Clang 22 with LLD and ThinLTO;
-macOS wheels use Apple Clang and ThinLTO with a macOS 13.3 deployment target.
-Windows wheels use MSVC with IPO, except for DLLs that require automatic symbol
-exports. Wheels include the QDMI driver and device bundles, `mqt-cc`, and
-`mqt-core-bench`. Their CMake package exposes the QDMI C interfaces and tool
-targets. Native CMake consumers require a matching LLVM SDK; see {doc}`cpp_api`.
-C++ development libraries and headers are available from source installations;
-the DD library is static.
+Prebuilt wheels include the compiler, simulator, QDMI driver, and device
+bundles. They also provide the `mqt-core` command with `compile`, `bench`,
+`simulate`, and `run` subcommands. You can use the bundled QDMI C interfaces
+from a CMake application without installing an LLVM SDK; see {doc}`cpp_api`. C++
+development libraries and headers require a source installation.
+
+The wheels use portable CPU settings and the pinned LLVM/MLIR SDK with
+assertions and ABI-breaking checks disabled. Linux builds target manylinux_2_28
+using Clang 23.1.6, mold from the SDK, and ThinLTO. macOS builds use Apple Clang
+and ThinLTO with a macOS 13.3 deployment target. Windows builds use MSVC and
+interprocedural optimization (IPO), except for DLLs that require automatic
+symbol exports.
+
+### Command-line tools
+
+Run MQT Core in an isolated tool environment with
+[uv](https://docs.astral.sh/uv/guides/tools/):
+
+```sh
+uvx mqt-core bench list
+uvx mqt-core bench describe ghz
+uvx mqt-core compile input.qasm --qdmi-device=mqt.ddsim.default -o output.bc
+uvx mqt-core simulate output.bc --shots 1024
+```
+
+`uvx` installs and caches the package and runs its `mqt-core` entry point. For a
+persistent command, use `uv tool install mqt-core` or `pipx install mqt-core`. A
+regular package installation also provides `mqt-core` and `python -m mqt.core`,
+with the same arguments:
+
+```sh
+mqt-core --help
+mqt-core compile --help
+mqt-core bench --help
+mqt-core simulate --help
+mqt-core run --help
+mqt-core --version
+mqt-core --include-dir
+mqt-core --cmake-dir
+```
+
+The path options report directories in the installed package and fail if those
+directories are missing. `--include-dir` selects the native headers and
+`--cmake-dir` locates the CMake package root, including bundled dependencies,
+for `find_package(mqt-core)`.
+
+`simulate` accepts OpenQASM (`.qasm`), QC MLIR (`.mlir`), and `jeff` (`.jeff`)
+files, plus Base or Adaptive QIR in LLVM text or bitcode form (`.ll` or `.bc`).
+It runs DDSIM in a separate worker process and prints counts JSON to standard
+output. Use `--shots` to set the number of samples (default: 1024) and `--seed`
+for reproducible sampling. QIR must contain one entry point with a Base or
+Adaptive profile. Use `mqt-core simulate circuit.qasm` to compile and simulate
+OpenQASM directly. See the
+[benchmark workflow](benchmarks.md#run-the-command-line-workflow) for
+generation, compilation, simulation, and evaluation.
+
+### Run on a QDMI device
+
+The Python command discovers manifests advertised by installed provider
+packages, using the same mechanism as the Python QDMI API. For example,
+`iqm-qdmi` registers `iqm.emerald`. List available IDs without opening device
+sessions:
+
+```sh
+uvx --with iqm-qdmi mqt-core compile --qdmi-list-devices
+```
+
+To compile and submit through one device session:
+
+```sh
+export IQM_TOKEN='<your token>'
+uvx --with iqm-qdmi mqt-core run circuit.qasm --qdmi-device=iqm.emerald --shots=1024
+```
+
+`run` compiles OpenQASM, QC MLIR, and `jeff` sources for the selected device. It
+submits QIR (`.ll`, `.bc`), IQM JSON (`.json`), and QPY (`.qpy`) files as
+serialized device programs. The device must support the submitted format. Both
+commands print counts JSON and require compiled sources to return at least one
+classical output bit. To sample the final qubits of an OpenQASM source without
+classical outputs, use {py:func}`mqt.core.mlir.sample`. `simulate` uses DDSIM
+and accepts `--seed` for reproducible sampling.
+
+Source execution reconstructs logical readout using the compiler's result
+layout. Submitting serialized programs returns raw device counts: the program
+file does not retain that mapping. Run the source directly to preserve its
+logical output order and repeated measurements.
+
+To keep the compiled IQM circuit for inspection or repeated submission:
+
+```sh
+uvx --with iqm-qdmi mqt-core compile circuit.qasm --qdmi-device=iqm.emerald -o circuit.json
+uvx --with iqm-qdmi mqt-core run circuit.json --qdmi-device=iqm.emerald --shots=1024
+```
+
+The IQM provider reads `IQM_TOKEN` and supplies the device's supported formats
+and hardware information. The compiler selects IQM JSON for this device. Each
+command opens its own device session; the single `run` command shares one
+session between compilation and submission. These examples submit to the
+selected IQM device. For local execution, use `simulate` instead.
+
+For a persistent installation, use `uv tool install --with iqm-qdmi mqt-core`,
+then invoke `mqt-core` directly. Provider discovery also works with regular
+Python installations. A standalone native executable uses the configured
+[QDMI registry](qdmi/driver.md); Python package discovery belongs to the Python
+launcher.
+
+### Export jeff and QPY
+
+The native compiler can export `jeff`. The Python command can additionally
+export Qiskit's QPY format when Qiskit is installed:
+
+```sh
+uvx mqt-core compile circuit.qasm -o circuit.jeff
+uvx --with=qiskit mqt-core compile circuit.qasm -o circuit.qpy
+```
+
+When `--emit` is omitted, `.jeff`, `.qasm`, `.ll`, `.bc`, and `.qpy` select
+jeff, OpenQASM 3, textual QIR, QIR bitcode, and QPY respectively. Untargeted QIR
+defaults to the Adaptive profile; use `--emit=qir-base` to select Base. For a
+QDMI device, QIR uses Adaptive when supported and Base otherwise, with the
+encoding selected by the extension. `.json` selects IQM JSON and requires a
+suitable target. Explicit `--emit` or `--payload-spec` settings take precedence.
+Without a recognized extension, untargeted compilation defaults to QC MLIR and
+device compilation selects a supported execution format.
+
+`--with=qiskit` installs the optional serializer directly. Installing
+`mqt-core[qiskit]` instead also applies MQT Core's Qiskit dependency
+requirements. QPY output preserves target gate aliases, physical qubit
+addresses, and layout metadata. QPY submission does not require Qiskit on the
+client when the destination device accepts QPY directly.
+
+The Python command runs the shared native compiler and Qiskit's serializer in
+one process. Native compilation options also apply to QPY output. Reoptimizing
+previously mapped MLIR discards its existing layout metadata.
 
 ### Building from source
 
-Build from source to tune Core for the machine that will run it:
+Build from source to tune MQT Core for the machine that will run it:
 
 ::::{tab-set}
 :sync-group: installer
@@ -115,18 +240,17 @@ pip install mqt.core --no-binary mqt.core
 
 This requires a C++20-capable
 [C++ compiler](https://en.wikipedia.org/wiki/List_of_compilers#C++_compilers)
-and [CMake](https://cmake.org/) 3.28 or newer. CMake downloads a compatible
+and [CMake](https://cmake.org/) 3.29 or newer. CMake downloads a compatible
 LLVM/MLIR SDK when none is available; see {ref}`setting-up-mlir` for supported
 platforms and offline builds.
 
 Local Release source builds default to `DEPLOY=OFF`, which enables native CPU
-tuning and LTO when the compiler supports them. On Linux, Clang with its
-matching LLD linker is a useful choice; on macOS, use Apple Clang from Xcode.
-For example, with Clang 23 installed on Linux:
+tuning and LTO when the compiler supports them. To use mold from the SDK with
+matching Clang 23.1.6 on Linux, pass the same setting as the release wheels.
 
 ```console
 CC=clang-23 CXX=clang++-23 uv pip install mqt.core --no-binary mqt.core \
-  -Ccmake.define.CMAKE_LINKER_TYPE=LLD
+  -Ccmake.define.MQT_CORE_USE_SDK_MOLD=ON
 ```
 
 Keep native builds on compatible CPUs. For redistribution, set
@@ -145,19 +269,19 @@ link otherwise repeats code generation from the libraries. Use `-DENABLE_IPO=ON`
 to test IPO explicitly. CI builds default IPO off on all platforms; release
 wheels explicitly enable it.
 
-With CMake 3.29 or newer, Clang with LLD on Linux and Apple Clang with Apple's
-linker cache ThinLTO results under `thinlto-cache-<configuration>` in the build
-directory. The linkers prune this cache automatically; Linux uses a 1 GiB size
-policy. Linux LLD builds also fold identical code outside Debug builds.
-`-DENABLE_CACHE=OFF` disables automatic compiler and linker caching. Explicit
-`CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER` settings take
-precedence over compiler-cache detection, including an empty value to disable it
-for one language.
+On Linux, Clang caches ThinLTO results when using LLD or mold from the SDK.
+Apple Clang also caches them with Apple's linker. The linkers prune the
+`thinlto-cache-<configuration>` directory automatically. Linux uses a 1 GiB
+cache limit and enables safe identical code folding outside Debug builds with
+these linkers. `-DENABLE_CACHE=OFF` disables automatic compiler and linker
+caching. Explicit `CMAKE_C_COMPILER_LAUNCHER` and `CMAKE_CXX_COMPILER_LAUNCHER`
+settings take precedence over compiler-cache detection, including an empty value
+to disable it for one language.
 
-Native tuning and LTO apply to the Core code being compiled. Prebuilt LLVM/MLIR
-SDK libraries retain their own build settings, and LTO does not optimize across
-separate shared libraries. Benchmark your application before changing the
-compiler or LTO settings.
+Native tuning and LTO apply to the MQT Core code being compiled. Prebuilt
+LLVM/MLIR SDK libraries retain their own build settings, and LTO does not
+optimize across separate shared libraries. Benchmark your application before
+changing the compiler or LTO settings.
 
 ## Integrating MQT Core into Your Project
 
@@ -454,7 +578,7 @@ CMake settings control the fallback:
 | Setting                      | Default         | Effect                                               |
 | ---------------------------- | --------------- | ---------------------------------------------------- |
 | `MQT_CORE_AUTO_INSTALL_MLIR` | `ON`            | Download an SDK when none is available.              |
-| `MQT_CORE_MLIR_VERSION`      | `23.1.2`        | Select a version from the pinned installer manifest. |
+| `MQT_CORE_MLIR_VERSION`      | `23.1.6`        | Select a version from the pinned installer manifest. |
 | `MQT_CORE_MLIR_ASSERTIONS`   | Build-dependent | Select an SDK with LLVM assertions enabled.          |
 
 All automatic downloads use Release SDKs. Assertions default to `ON` for
@@ -500,7 +624,8 @@ cmake -S . -B build -DMLIR_DIR=/path/to/installation/lib/cmake/mlir
 Replace `/path/to/installation` with the actual path to the MLIR installation.
 
 Alternatively, you can set the {code}`MLIR_DIR` environment variable to the same
-path before running CMake:
+path before running CMake. A repository-local `.env` file can supply `MLIR_DIR`
+when neither CMake nor the environment selects an SDK.
 
 ::::{tab-set}
 

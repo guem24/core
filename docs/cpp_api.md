@@ -12,9 +12,9 @@ is generated from the same source revision as this guide.
 
 ## Use the wheel's native runtime
 
-The Python wheel supplies the QDMI driver, device bundles, and the `mqt-cc` and
-`mqt-core-bench` executables. Its CMake package exposes the QDMI C interfaces;
-C++ DD, QDMI client, and benchmark libraries require a source installation.
+The Python wheel supplies the QDMI driver, device bundles, and the `mqt-core`
+executable. Its CMake package exposes the QDMI C interfaces; C++ DD, QDMI
+client, and benchmark libraries require a source installation.
 
 This application runs one deterministic shot through DDSIM's worker using the
 builtin driver's C interface. Its bundle contains only the DDSIM device. Save it
@@ -22,8 +22,6 @@ as `main.cpp`:
 
 ```cpp
 #include "qdmi/client.h"
-
-#include "llvm/Support/raw_ostream.h"
 
 #include <cstddef>
 #include <stdexcept>
@@ -66,7 +64,6 @@ int main() {
   if (std::string(result) != "1") {
     return 1;
   }
-  llvm::outs() << "DDSIM result: " << result << '\n';
 }
 ```
 
@@ -78,27 +75,28 @@ project(qdmi-example LANGUAGES CXX)
 find_package(mqt-core CONFIG REQUIRED COMPONENTS Runtime)
 add_executable(qdmi-example main.cpp)
 target_compile_features(qdmi-example PRIVATE cxx_std_20)
-target_link_libraries(qdmi-example PRIVATE MQT::CoreQDMIDriver LLVMSupport)
+target_link_libraries(qdmi-example PRIVATE MQT::CoreQDMIDriver)
 mqt_copy_qdmi_runtime(qdmi-example MQT::CoreQDMI_DDSIM_Device)
 
 enable_testing()
 add_test(NAME qdmi-runtime COMMAND qdmi-example)
 ```
 
-With the wheel installed in the active environment and an LLVM SDK matching the
-major and minor version used to build MQT Core, run:
+With the wheel installed in the active environment, run:
 
 ```console
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(mqt-core-cli --cmake_dir)"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(mqt-core --cmake-dir)"
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The application prints `DDSIM result: 1`.
+The application returns success after checking that DDSIM measured `1`. The
+Runtime component requires no LLVM SDK.
 
-CMake also provides `MQT::mqt-cc` and `MQT::mqt-core-bench` imported executable
-targets. Use them in custom commands, or run `mqt-cc` and `mqt-core-bench` from
-the environment's command line.
+CMake provides the `MQT::mqt-core` imported executable target. Use
+`mqt-core compile` and `mqt-core bench` in custom commands or from the command
+line. DDSIM launches `mqt-core simulate --worker-socket <endpoint>` as a
+separate process using its internal worker protocol.
 
 ```{code-cell} ipython3
 :tags: [remove-cell]
@@ -112,10 +110,12 @@ subprocess.run([sys.executable, "../scripts/check_wheel_runtime.py"], check=True
 
 Build and install MQT Core from source, then request the `Development`
 component. It provides `MQT::CoreDD`, `MQT::CoreQDMI`, and `MQT::CoreBench`. The
-DD library is static; compile consumers with a compatible C++ toolchain.
-Development consumers require an LLVM SDK matching the major and minor version
-used to build MQT Core. CMake finds LLVM and propagates its headers and
-libraries through the imported targets.
+DD, QDMI C++ client, and benchmark libraries are static so LLVM errors stay
+within the consuming binary. Compile consumers with a compatible C++ toolchain.
+Development consumers require an LLVM SDK with the same major and minor version
+and the same ABI-breaking checks setting as the SDK used to build MQT Core.
+CMake checks compatibility and propagates the LLVM headers and libraries through
+the imported targets.
 
 ```cmake
 find_package(mqt-core CONFIG REQUIRED COMPONENTS Development)
@@ -124,6 +124,40 @@ target_link_libraries(my-application PRIVATE MQT::CoreDD)
 
 Point `CMAKE_PREFIX_PATH` at the source installation's prefix. See
 {doc}`installation` for source builds and other CMake integration options.
+
+## Handle native errors
+
+Fallible native operations return `llvm::Expected<T>` or `llvm::Error`. Check an
+`Expected` before accessing its value; consume or propagate its `takeError()` on
+failure. An `Error` converts to true on failure. Infallible operations return
+ordinary values or `void`; `optional<T>` represents successful absence, such as
+an unsupported optional QDMI property.
+
+Use `create(...)` for fallible construction:
+
+```cpp
+#include "dd/Package.hpp"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/raw_ostream.h"
+
+auto package = dd::Package::create(2);
+if (!package) {
+  llvm::logAllUnhandledErrors(package.takeError(), llvm::errs());
+  return 1;
+}
+```
+
+Errors own their messages and categories. Bindings translate them to Python
+exceptions. MLIR operations with a caller-owned context use `FailureOr<T>` or
+`LogicalResult` and report through that context's diagnostic engine. Native
+compilation boundaries capture those diagnostics in an owned error.
+
+QDMI C interfaces retain status codes and local provider logging. C++ wrappers
+preserve the original provider status in the error's `std::error_code`.
+Allocation exhaustion is outside the native recoverable-error contract; existing
+QDMI session and job handle allocations still return an error status. See
+[driver resource limits](qdmi/driver.md#driver-selection) and
+[QIR runtime failures](qir/index.md#runtime-failures) for direct execution.
 
 ## Extend the compiler or QIR runtime
 
@@ -137,11 +171,12 @@ part of the installed public-header reference above. See
 
 DD serializers, DOT exporters, statistics and number printers write to
 `llvm::raw_ostream`. The caller owns the stream and checks any sink errors;
-file-writing overloads report failures with exceptions. Use
+file-writing overloads report failures with `llvm::Error`. Use
 `llvm::raw_string_ostream` to collect output in a `std::string`.
 
 `Package::deserialize` reads borrowed `llvm::StringRef` bytes, including
 embedded NUL bytes. Use `Package::deserializeFile` for a filename. Binary
 serialization retains its native representation and is not portable between
 architectures. Serialized decimal weights are locale-independent; finite
-subnormal values are preserved.
+subnormal values are preserved. Complex weights use an explicit `+` or `-`
+between real and imaginary components, such as `1 - 2e3i`.

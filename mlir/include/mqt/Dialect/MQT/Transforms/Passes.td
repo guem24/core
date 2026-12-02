@@ -11,6 +11,72 @@
 
 include "mlir/Pass/PassBase.td"
 
+def RemoveUnusedQubits : Pass<"remove-unused-qubits", "mlir::ModuleOp"> {
+  let summary = "Remove unused quantum allocation and release pairs";
+  let description = [{
+    Removes unused QC and QCO qubits and QTensor registers. Gate-set targets
+    retain their program qubits. Run after canonicalization and before device
+    placement to avoid counting idle allocations against device capacity.
+    Register shrinking is handled by the corresponding QC and QTensor passes.
+  }];
+}
+
+def LowerQuantumModifiers : Pass<"lower-quantum-modifiers"> {
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::math::MathDialect", "mlir::qc::QCDialect",
+                           "mlir::qco::QCODialect"];
+  let summary = "Lower quantum modifiers to supported gate forms";
+  let description = [{
+    Lowers nested controls, inverses and supported powers, preserving controlled
+    relative phase and folding generated arithmetic. Fixed single-qubit QCO
+    gates support runtime powers; other powers require constant parameters.
+    A fractional power can scale a constant rotation angle when its magnitude is
+    below 2π, or below π for phase gates (`p` and `gphase`).
+    Unsupported powers remain for the consuming conversion to diagnose.
+
+    Run after inlining and modifier unrolling to prepare gates for conversion.
+    Adjacent-gate optimization and CFG cleanup are separate passes.
+  }];
+}
+
+def SimplifyQuantum : Pass<"simplify-quantum"> {
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::math::MathDialect", "mlir::qc::QCDialect",
+                           "mlir::qco::QCODialect"];
+  let summary = "Simplify quantum gates and modifiers";
+  let description = [{
+    Eliminates identity gates, cancels inverse pairs, combines rotations and
+    specializes gates and modifiers in QC or QCO programs. Generated arithmetic
+    is folded. Rotation elimination uses an absolute parameter tolerance of
+    1e-15, not a circuit error bound.
+
+    Use this pass when the gate sequence may change. Use canonicalization for
+    classical and structural cleanup. CFG simplification is separate.
+  }];
+}
+
+def LegalizeControlFlow : Pass<"legalize-control-flow", "mlir::ModuleOp"> {
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::mqt::MQTDialect",
+                           "mlir::scf::SCFDialect"];
+  let summary = "Adapt SCF control flow to the selected execution format";
+  let description = [{
+    Uses an explicit `payload-spec` attribute when set, otherwise reads
+    `mqt.target_env`. Retains covered SCF branches and loops, lowers unsupported
+    index switches to nested forward branches when possible, and rejects
+    unsupported residual control flow. Loop bounds and steps must be literal
+    constants when the execution format requires a known trip count. Switch expansion
+    respects the forward-branching depth limit and a maximum generated nesting
+    depth of 256.
+
+    Run after constant propagation and cleanup. For QCO programs, use
+    `legalize-qco-control-flow`, which also checks quantum state and handles
+    QCO branches.
+  }];
+  let options = [Option<
+      "payloadSpec", "payload-spec", "std::string", "\"\"",
+      "Explicit #mqt.payload_spec; defaults to mqt.target_env.">];
+}
+
 def PromoteClassicalMemory
     : Pass<"promote-classical-memory", "mlir::ModuleOp"> {
   let summary = "Promote local classical memory to SSA values";
@@ -44,7 +110,7 @@ def NormalizeGlobalPhases : Pass<"normalize-global-phases", "mlir::ModuleOp"> {
   let summary = "Normalize scoped QC and QCO global phases";
   let description = [{
     Combines direct `qc.gphase` and `qco.gphase` operations into at most one
-    operation per basic block, placed immediately before the block terminator.
+    operation per basic block, placed at the last phase contribution.
     Nested regions are normalized independently, except power subtrees, which
     remain unchanged: phase rounding can be amplified by a large exponent.
 
@@ -54,11 +120,29 @@ def NormalizeGlobalPhases : Pass<"normalize-global-phases", "mlir::ModuleOp"> {
     computations in verified modifier bodies move once, in source order, before
     the outermost enclosing `inv` or `ctrl`.
 
-    Constant angles are reduced modulo 2π. Symbolic sums are balanced and
-    reduced with `2 * atan(tan(angle / 2))` to keep runtime phases in range.
+    Constant sums retain their rounding residual until reduction modulo 2π.
+    The pass balances the symbolic terms and reduces their sum with
+    `2 * atan(tan(angle / 2))` before adding the constant offset.
     Function, CFG, structured-control-flow, and unknown region boundaries are
     preserved. The pass does not scan an enclosing module from individual
     rewrite patterns.
+  }];
+}
+
+def DropGlobalPhases : Pass<"drop-global-phases", "mlir::ModuleOp"> {
+  let summary = "Discard final-program QC and QCO global phases";
+  let description = [{
+    Erases direct global phases in the function marked `mqt.entry_point`,
+    including its classical execution paths. Phases in helper functions and
+    quantum modifier bodies are retained: they can become observable relative
+    phases under coherent control or non-integer powers. Modules without an
+    entry point are unchanged.
+
+    This pass preserves measurement probabilities, not exact statevectors or
+    unitaries. Run it only when the final program's global phase is irrelevant.
+    It does not remove angle producers; subsequent dead-code elimination may
+    remove unused pure computations. Normalize modifiers separately to expose
+    further disposable phases while retaining relative phases.
   }];
 }
 

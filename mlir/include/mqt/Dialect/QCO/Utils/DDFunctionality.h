@@ -11,6 +11,7 @@
 #pragma once
 
 #include "dd/Package_fwd.hpp"
+#include "dd/Pauli.hpp"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Attributes.h"
@@ -22,9 +23,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,6 +44,8 @@ using DDArgumentBindings = DenseMap<Value, Attribute>;
 /// Counted loops and the total number of gates are not bounded by this budget.
 struct DDExecutionOptions {
   size_t maxWhileIterations = 1'000'000'000;
+  /// Maximum number of DD wires, including wires whose lifetimes have ended.
+  size_t maxQubits = std::numeric_limits<size_t>::max();
 };
 
 /// An uncollapsed sampling state and the package that owns its DD nodes.
@@ -121,6 +126,23 @@ FailureOr<dd::VectorDD> simulateStatevector(
     const DDArgumentBindings& argumentBindings = DDArgumentBindings(),
     const DDExecutionOptions& options = {});
 
+/// Evaluate real Pauli sums on one uncollapsed zero-state preparation.
+///
+/// State preparation has the same restrictions as `simulateStatevector`.
+/// The package and state are owned by this call. Observable labels span all
+/// output wires, with the rightmost character acting on wire zero. No dense
+/// state or observable is materialized. Results follow observable order.
+///
+/// The containing module must pass MLIR verification and
+/// `qco::verifyLinearity`.
+///
+/// Emits a diagnostic and returns failure for invalid observables or
+/// non-finite expectations.
+FailureOr<std::vector<dd::fp>> expectationValues(
+    func::FuncOp func, std::span<const dd::PauliObservable> observables,
+    const DDArgumentBindings& argumentBindings = DDArgumentBindings(),
+    const DDExecutionOptions& options = {});
+
 /// Sample a single-block QCO function from the zero state.
 ///
 /// Returned CBit registers and Boolean values use conventional count-string
@@ -129,8 +151,8 @@ FailureOr<dd::VectorDD> simulateStatevector(
 /// samples all DD wires. Terminal measurements use
 /// one simulation for all shots. Counts-only sampling groups outcomes directly
 /// in the DD. Adaptive programs share shot prefixes through for/while loops,
-/// conditionals and index switches. Measurements in called functions use
-/// independent shots. Seeded draws are reproducible for a fixed sampling
+/// conditionals, index switches, and non-recursive function calls.
+/// Seeded draws are reproducible for a fixed sampling
 /// strategy; requesting individual outcomes may select another strategy.
 ///
 /// The containing module must pass MLIR verification and

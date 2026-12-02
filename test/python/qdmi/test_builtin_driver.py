@@ -11,13 +11,15 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from mqt.core.qdmi import builtin_driver
+from mqt.core.mlir import CompilerTarget, OutputFormat, compile_program
+from mqt.core.qdmi import ProgramFormat, builtin_driver
 
 
 def test_manifest_registration_and_offline_enumeration(tmp_path: Path) -> None:
@@ -120,3 +122,79 @@ def test_sc_open_device_accepts_runtime_configuration(tmp_path: Path) -> None:
     assert inline.qubits_num() == device.qubits_num()
     with pytest.raises(ValueError, match="Expected object key"):
         builtin_driver.open_device("mqt.sc.default", device_config="{")
+
+
+def test_ddsim_session_width_scopes_fresh_devices() -> None:
+    """Session capacity must not leak into other sessions or site lists."""
+    small = builtin_driver.open_device("mqt.ddsim.default", custom1="2")
+    assert small.qubits_num() == 2
+    assert len(small.sites()) == 2
+    assert CompilerTarget.from_device(small).num_sites == 2
+    assert builtin_driver.open_device("mqt.ddsim.default").qubits_num() == 65535
+    with pytest.raises(ValueError, match="Invalid argument"):
+        builtin_driver.open_device("mqt.ddsim.default", custom1="65536")
+
+
+def test_seeded_adaptive_qir_ignores_worker_budget() -> None:
+    """The process-wide slot budget does not change logical sampling streams."""
+    source = (
+        'OPENQASM 3; include "stdgates.inc"; qubit q; bit[2] c; h q; c[0] = measure q; reset q; h q; c[1] = measure q;'
+    )
+    program = compile_program(source, output=OutputFormat.QIR_ADAPTIVE).to_llvm_ir()
+    script = """
+import json
+import sys
+from mqt.core.qdmi import ProgramFormat, builtin_driver
+program = sys.stdin.read()
+device = builtin_driver.open_device("mqt.ddsim.default")
+results = []
+for workers in (0, 4):
+    job = device.submit_job(program, ProgramFormat.QIR_ADAPTIVE_STRING, 1024,
+                            custom1=17, custom2=True, custom3=workers)
+    assert job.wait()
+    results.append([job.get_counts(), job.get_shots()])
+print(json.dumps(results))
+"""
+    results = []
+    for budget in (1, 2, 4):
+        # Each process initializes its own worker budget once.
+        result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+            [sys.executable, "-c", script],
+            env={**os.environ, "MQT_CORE_DD_WORKER_BUDGET": str(budget)},
+            check=True,
+            capture_output=True,
+            input=program,
+            text=True,
+        )
+        for counts, shots in json.loads(result.stdout):
+            assert len(counts) == 4
+            assert sum(counts.values()) == len(shots) == 1024
+            results.append((counts, shots))
+    assert all(result == results[0] for result in results[1:])
+
+
+def test_adaptive_qir_histogram_preserves_bit_order() -> None:
+    """Per-shot classical effects keep count-only sampling on the dynamic path."""
+    source = 'OPENQASM 3; include "stdgates.inc"; qubit[2] q; h q[0]; x q[1]; bit[2] c = measure q;'
+    program = compile_program(source, output=OutputFormat.QIR_ADAPTIVE).to_llvm_ir()
+    program += "\n@counter = internal global i64 0\n"
+    initialize = "  call void @__quantum__rt__initialize(ptr null)"
+    assert initialize in program
+    program = program.replace(
+        initialize,
+        initialize + "\n  %old = load volatile i64, ptr @counter\n"
+        "  %next = add i64 %old, 1\n  store volatile i64 %next, ptr @counter",
+        1,
+    )
+    device = builtin_driver.open_device("mqt.ddsim.default")
+    results = []
+    for capture in (False, True):
+        job = device.submit_job(
+            program, ProgramFormat.QIR_ADAPTIVE_STRING, 1024, custom1=17, custom2=capture, custom3=4
+        )
+        assert job.wait()
+        counts = job.get_counts()
+        assert set(counts) == {"10", "11"}
+        assert sum(counts.values()) == 1024
+        results.append(counts)
+    assert results[0] == results[1]
