@@ -17,7 +17,6 @@
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
 #include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
-#include "mqt/Dialect/QCO/Utils/Matrix.h"
 
 #include "gtest/gtest.h"
 
@@ -746,10 +745,10 @@ TEST_F(QAssertIRTest, RejectsSpanDuplicateState) {
 // Use in QCO
 //===----------------------------------------------------------------------===//
 
-// All assertions share one check against modifier bodies, so one assertion
-// per modifier is enough.
+// QCO rejects every non-unitary operation in modifier bodies with one shared
+// check, so one assertion per modifier is enough.
 constexpr const char* MODIFIER_BODY_ERROR =
-    "must not be used inside the body of a unitary operation";
+    "body must contain only unitary operations";
 
 TEST_F(QAssertIRTest, RejectsAssertionInControlBody) {
   expectRejected(R"mlir(
@@ -804,6 +803,31 @@ TEST_F(QAssertIRTest, RejectsAssertionInPowerBody) {
                  MODIFIER_BODY_ERROR);
 }
 
+TEST_F(QAssertIRTest, RejectsAssertionInNestedModifierBody) {
+  // Each modifier verifies its own body, so an assertion in a modifier nested
+  // in another is rejected too.
+  expectRejected(R"mlir(
+    module {
+      func.func @main() {
+        %a0 = qco.alloc : !qco.qubit
+        %b0 = qco.alloc : !qco.qubit
+        %a1, %b1 = qco.ctrl(%a0) targets (%t0 = %b0) {
+          %t1 = qco.inv(%u0 = %t0) {
+            %u1 = qco.x %u0 : !qco.qubit
+            %u2 = qassert.sup %u1 : !qco.qubit
+            qco.yield %u2 : !qco.qubit
+          } : {!qco.qubit} -> {!qco.qubit}
+          qco.yield %t1 : !qco.qubit
+        } : ({!qco.qubit}, {!qco.qubit})
+        qco.sink %a1 : !qco.qubit
+        qco.sink %b1 : !qco.qubit
+        return
+      }
+    }
+  )mlir",
+                 MODIFIER_BODY_ERROR);
+}
+
 TEST_F(QAssertIRTest, RejectsAssertionInUnitaryFunction) {
   // A modifier body can call an `mqt.unitary` function, so the function body
   // also runs on only one branch of a superposition.
@@ -827,10 +851,10 @@ TEST_F(QAssertIRTest, RejectsAssertionInUnitaryFunction) {
       }
     }
   )mlir",
-                 "must not be used inside an mqt.unitary function");
+                 "unitary QCO function body contains an unsupported operation");
 }
 
-TEST_F(QAssertIRTest, AssertionsOnlyReadAndHaveNoMatrix) {
+TEST_F(QAssertIRTest, AssertionsArePureWireOps) {
   auto moduleOp = parse(R"mlir(
     module {
       func.func @main() {
@@ -856,8 +880,7 @@ TEST_F(QAssertIRTest, AssertionsOnlyReadAndHaveNoMatrix) {
   ASSERT_TRUE(ent);
   ASSERT_TRUE(eq);
   ASSERT_TRUE(span);
-  // The read effect keeps remove-dead-gates from removing an assertion, and
-  // the missing matrix keeps passes from treating it as an identity gate.
+  // Assertions are pure wire operations, not unitaries.
   for (Operation* op : {
            sup.getOperation(),
            ent.getOperation(),
@@ -865,12 +888,9 @@ TEST_F(QAssertIRTest, AssertionsOnlyReadAndHaveNoMatrix) {
            span.getOperation(),
        }) {
     SCOPED_TRACE(op->getName().getStringRef().str());
-    EXPECT_TRUE(hasSingleEffect<MemoryEffects::Read>(op));
-    auto unitary = dyn_cast<qco::UnitaryOpInterface>(op);
-    ASSERT_TRUE(unitary);
-    EXPECT_FALSE(unitary.hasCompileTimeKnownUnitaryMatrix());
-    qco::DynamicMatrix matrix;
-    EXPECT_FALSE(unitary.getUnitaryMatrixDynamic(matrix));
+    EXPECT_TRUE(isPure(op));
+    EXPECT_TRUE(isa<qco::WireOpInterface>(op));
+    EXPECT_FALSE(isa<qco::UnitaryOpInterface>(op));
   }
 }
 
@@ -893,13 +913,17 @@ TEST_F(QAssertIRTest, InterfaceMapsResultsToOperandsByPosition) {
   auto ent = findSingle<qassert::EntOp>(*moduleOp);
   ASSERT_TRUE(ent);
 
-  auto unitary = cast<qco::UnitaryOpInterface>(ent.getOperation());
+  auto wires = cast<qco::WireOpInterface>(ent.getOperation());
   for (size_t i = 0; i < 2; ++i) {
-    EXPECT_EQ(unitary.getInputForOutput(ent.getQubitsOut()[i]),
+    EXPECT_EQ(wires.getInputForOutput(ent.getQubitsOut()[i]),
               ent.getQubitsIn()[i]);
-    EXPECT_EQ(unitary.getOutputForInput(ent.getQubitsIn()[i]),
+    EXPECT_EQ(wires.getOutputForInput(ent.getQubitsIn()[i]),
               ent.getQubitsOut()[i]);
   }
+  // A value of another operation has no corresponding wire, as for QCO's own
+  // wire operations.
+  EXPECT_FALSE(wires.getInputForOutput(ent.getQubitsIn()[0]));
+  EXPECT_FALSE(wires.getOutputForInput(ent.getQubitsOut()[0]));
 }
 
 /// A program that uses an assertion where QCO checks that each qubit leaving

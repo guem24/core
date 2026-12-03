@@ -241,6 +241,76 @@ INSTANTIATE_TEST_SUITE_P(
 // Several assertions
 //===----------------------------------------------------------------------===//
 
+TEST_F(QAssertOptimizationTest, RemoveDeadGatesKeepsAssertionInElseOrNestedIf) {
+  // The assertion sits only in the else branch, or in an if inside an if.
+  // remove-dead-gates must look through every region of the outer if.
+  struct Case {
+    const char* name;
+    const char* program;
+  };
+  for (const auto& [name, program] : {
+           Case{
+               .name = "ElseBranch",
+               .program = R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %m0 = qco.alloc : !qco.qubit
+        %p0 = qco.alloc : !qco.qubit
+        %m1, %c = qco.measure %m0 : !qco.qubit
+        %p1 = qco.h %p0 : !qco.qubit
+        %p2 = qco.if %c args(%x0 = %p1) -> (!qco.qubit) {
+          qco.yield %x0 : !qco.qubit
+        } else args(%x0 = %p1) {
+          %x1 = qassert.sup %x0 : !qco.qubit
+          qco.yield %x1 : !qco.qubit
+        }
+        qco.sink %m1 : !qco.qubit
+        qco.sink %p2 : !qco.qubit
+        return %c : i1
+      }
+    }
+  )mlir",
+           },
+           Case{
+               .name = "NestedIf",
+               .program = R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %m0 = qco.alloc : !qco.qubit
+        %p0 = qco.alloc : !qco.qubit
+        %m1, %c = qco.measure %m0 : !qco.qubit
+        %p1 = qco.h %p0 : !qco.qubit
+        %p2 = qco.if %c args(%x0 = %p1) -> (!qco.qubit) {
+          %x1 = qco.x %x0 : !qco.qubit
+          %x2 = qco.if %c args(%y0 = %x1) -> (!qco.qubit) {
+            %y1 = qassert.sup %y0 : !qco.qubit
+            qco.yield %y1 : !qco.qubit
+          } else args(%y0 = %x1) {
+            qco.yield %y0 : !qco.qubit
+          }
+          qco.yield %x2 : !qco.qubit
+        } else args(%x0 = %p1) {
+          qco.yield %x0 : !qco.qubit
+        }
+        qco.sink %m1 : !qco.qubit
+        qco.sink %p2 : !qco.qubit
+        return %c : i1
+      }
+    }
+  )mlir",
+           },
+       }) {
+    SCOPED_TRACE(name);
+    auto moduleOp = parse(program);
+    ASSERT_TRUE(moduleOp);
+
+    ASSERT_TRUE(runPass(*moduleOp, qco::createRemoveDeadGates()).succeeded());
+
+    EXPECT_EQ(count<qassert::SupOp>(*moduleOp), 1);
+    EXPECT_EQ(count<qco::HOp>(*moduleOp), 1);
+  }
+}
+
 TEST_F(QAssertOptimizationTest, ChainedAssertionsSurviveCleanup) {
   // Bell pair, then all four assertions directly after each other.
   auto moduleOp = parse(R"mlir(
