@@ -8,7 +8,6 @@
  * Licensed under the MIT License
  */
 
-#include "mqt/Dialect/MQT/Utils/ConstantFolding.h"
 #include "mqt/Dialect/MQT/Utils/Parameters.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/QCOUtils.h"
@@ -22,7 +21,6 @@
 
 #include <cmath>
 #include <complex>
-#include <optional>
 #include <variant>
 
 using namespace mlir;
@@ -35,27 +33,13 @@ void POp::build(OpBuilder& odsBuilder, OperationState& odsState, Value qubitIn,
   build(odsBuilder, odsState, qubitIn, thetaOperand);
 }
 
-OpFoldResult POp::fold(FoldAdaptor /*adaptor*/) {
-  if (const auto theta = valueToDouble(getTheta());
-      theta && std::abs(*theta) <= PARAMETER_COMPARISON_TOLERANCE) {
-    return getInputQubit(0);
-  }
-  return {};
-}
-
-void POp::getCanonicalizationPatterns(RewritePatternSet& results,
-                                      MLIRContext* /*context*/) {
+void POp::getOptimizationPatterns(RewritePatternSet& results,
+                                  MLIRContext* /*context*/) {
+  results.add(removeZeroRotation<POp>);
   results.add(&mergeOneTargetOneParameter<POp>);
 }
 
 Matrix2x2 POp::unitaryMatrix(const double theta) {
   return Matrix2x2::fromElements(1, 0,                       // row 0
                                  0, std::polar(1.0, theta)); // row 1
-}
-
-std::optional<Matrix2x2> POp::getUnitaryMatrix() {
-  if (const auto theta = valueToDouble(getTheta())) {
-    return unitaryMatrix(*theta);
-  }
-  return std::nullopt;
 }

@@ -18,6 +18,7 @@
 #include "mqt/Dialect/MQT/Utils/Parameters.h"
 #include "mqt/Dialect/QC/Builder/QCProgramBuilder.h"
 #include "mqt/Dialect/QC/IR/QCDialect.h"
+#include "mqt/Dialect/QC/IR/QCOps.h"
 #include "mqt/Dialect/QC/Translation/StandardGate.h"
 #include "mqt/Support/IntegerExpressions.h"
 
@@ -40,22 +41,30 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -67,7 +76,6 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -76,6 +84,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace mqt::bindings::qiskit {
@@ -86,13 +95,91 @@ using mlir::mqt::FloatExpression;
 using LocalParameters = llvm::StringMap<mlir::Value>;
 using GlobalParameters = llvm::StringMap<mlir::Value>;
 using ValidationParameters = llvm::StringMap<Parameter>;
+using ParameterIdentities = llvm::StringMap<std::optional<std::string>>;
 
 namespace {
 struct GateImportState {
+  bool native = false;
+  llvm::StringMap<mlir::func::FuncOp> opaqueGates;
   llvm::DenseMap<uintptr_t, mlir::func::FuncOp> gates;
-  std::map<std::vector<uint32_t>, mlir::func::FuncOp> permutations;
+  llvm::DenseMap<std::pair<mlir::StringAttr, size_t>,
+                 llvm::SmallVector<mlir::func::FuncOp, 1>>
+      gateBodies;
+  llvm::DenseMap<llvm::SmallVector<uint32_t, 0>, mlir::func::FuncOp,
+                 llvm::DenseMapInfo<llvm::ArrayRef<uint32_t>>>
+      permutations;
   llvm::StringSet<> functionNames;
   llvm::StringMap<size_t> nextFunctionSuffix;
+
+  std::string uniqueName(llvm::StringRef name) {
+    if (functionNames.insert(name).second) {
+      return name.str();
+    }
+    auto& suffix = nextFunctionSuffix[name];
+    for (;; ++suffix) {
+      auto symbol = (name + "_" + llvm::Twine(suffix)).str();
+      if (functionNames.insert(symbol).second) {
+        return symbol;
+      }
+    }
+  }
+
+  mlir::func::FuncOp internGate(mlir::func::FuncOp function,
+                                mlir::StringAttr name) {
+    // Callees already have canonical symbols. Hash lowered operations, then
+    // compare their regions to check exact attributes and SSA wiring.
+    using Equivalence = mlir::OperationEquivalence;
+    constexpr auto flags =
+        Equivalence::IgnoreLocations | Equivalence::IgnoreCommutativity;
+    const auto hashOperand = [](mlir::Value value) -> llvm::hash_code {
+      if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(value)) {
+        return argument.getArgNumber();
+      }
+      return Equivalence::ignoreHashValue(value);
+    };
+    llvm::hash_code hash = hash_value(function.getFunctionType());
+    function.getBody().walk([&](mlir::Operation* op) {
+      hash = llvm::hash_combine(
+          hash, Equivalence::computeHash(op, hashOperand,
+                                         Equivalence::ignoreHashValue, flags));
+    });
+    auto& candidates = gateBodies[{name, hash}];
+    for (auto candidate : candidates) {
+      if (Equivalence::isRegionEquivalentTo(&function.getBody(),
+                                            &candidate.getBody(), flags)) {
+        functionNames.erase(function.getName());
+        function.erase();
+        return candidate;
+      }
+    }
+    candidates.push_back(function);
+    return function;
+  }
+
+  llvm::Expected<mlir::func::FuncOp>
+  opaqueGate(mlir::qc::QCProgramBuilder& builder, llvm::StringRef name,
+             mlir::ValueRange operands) {
+    auto& function = opaqueGates[name];
+    if (function) {
+      if (function.getArgumentTypes() != operands.getTypes()) {
+        return llvm::createStringError(llvm::Twine("opaque gate '") + name +
+                                       "' has conflicting signatures");
+      }
+      return function;
+    }
+    mlir::OpBuilder::InsertionGuard guard(builder);
+    auto moduleOp = builder.getInsertionBlock()
+                        ->getParentOp()
+                        ->getParentOfType<mlir::ModuleOp>();
+    builder.setInsertionPointToStart(moduleOp.getBody());
+    function = mlir::func::FuncOp::create(
+        builder, builder.getLoc(), uniqueName("opaque"),
+        builder.getFunctionType(operands.getTypes(), {}));
+    function.setPrivate();
+    function->setAttr(mlir::mqt::MQTDialect::SourceNameAttrHelper::getNameStr(),
+                      builder.getStringAttr(name));
+    return function;
+  }
 };
 } // namespace
 
@@ -705,7 +792,7 @@ struct ImportedVariables {
     mlir::Value value;
     bool initialized = false;
   };
-  using Environment = std::map<std::string, Entry>;
+  using Environment = llvm::StringMap<Entry>;
   Environment variables;
   mlir::qc::QCProgramBuilder::LoopBuilder* loop = nullptr;
   std::vector<std::string> loopSlots;
@@ -718,21 +805,22 @@ struct ImportedVariables {
   [[nodiscard]] std::vector<std::string> slots() const {
     std::vector<std::string> result;
     for (const auto& [identity, entry] : variables) {
-      result.push_back(identity);
+      result.push_back(identity.str());
     }
+    llvm::sort(result);
     return result;
   }
   [[nodiscard]] llvm::SmallVector<mlir::Value>
   values(const std::vector<std::string>& keys) const {
     llvm::SmallVector<mlir::Value> result;
     for (const auto& key : keys) {
-      result.push_back(variables.at(key).value);
+      result.push_back(variables.find(key)->second.value);
     }
     return result;
   }
   void assign(const std::vector<std::string>& keys, mlir::ValueRange values) {
     for (auto [key, value] : llvm::zip_equal(keys, values)) {
-      variables.at(key).value = value;
+      variables.find(key)->second.value = value;
     }
   }
   void jumpLoop(bool continuing) {
@@ -821,8 +909,9 @@ struct ImportedVariables {
     variables = saved;
     assign(keys, results);
     for (auto& [key, entry] : variables) {
-      entry.initialized = (!thenReachable || thenValues.at(key).initialized) &&
-                          (!elseReachable || elseValues.at(key).initialized);
+      entry.initialized =
+          (!thenReachable || thenValues.find(key)->second.initialized) &&
+          (!elseReachable || elseValues.find(key)->second.initialized);
     }
     reachable = thenReachable || elseReachable;
   }
@@ -1443,11 +1532,12 @@ static void translateControlFlow(mlir::qc::QCProgramBuilder& builder,
                                    : mlir::ValueRange(*results));
         if (guaranteedFirst && (!exits.empty() || initialCounter)) {
           for (auto& [key, entry] : variables.variables) {
-            entry.initialized = (!initialCounter || !variables.reachable ||
-                                 finalVariables.at(key).initialized) &&
-                                llvm::all_of(exits, [&](const auto& exit) {
-                                  return exit.at(key).initialized;
-                                });
+            entry.initialized =
+                (!initialCounter || !variables.reachable ||
+                 finalVariables.find(key)->second.initialized) &&
+                llvm::all_of(exits, [&](const auto& exit) {
+                  return exit.find(key)->second.initialized;
+                });
           }
         }
         variables.reachable = true;
@@ -1817,7 +1907,7 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
       }
       // Definite initialization rejects reads until a store. The initial loop
       // state still needs a representable, unobservable scalar placeholder.
-      variables.variables.emplace(
+      variables.variables.try_emplace(
           variable.identity, ImportedVariables::Entry{
                                  .value = mlir::arith::ConstantOp::create(
                                      builder, type, builder.getZeroAttr(type)),
@@ -1857,7 +1947,7 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
           "Qiskit instruction definitions exceed the nesting limit of 64");
     }
     auto definition = circuit.definition(index);
-    std::vector<uint32_t> definitionQubits;
+    llvm::SmallVector<uint32_t> definitionQubits;
     definitionQubits.reserve(instruction.qubits.size());
     for (const auto qubit : instruction.qubits) {
       if (qubit >= qubitMap.size()) {
@@ -1866,7 +1956,7 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
       }
       definitionQubits.push_back(qubitMap[qubit]);
     }
-    std::vector<uint32_t> definitionClbits;
+    llvm::SmallVector<uint32_t> definitionClbits;
     definitionClbits.reserve(instruction.clbits.size());
     for (const auto clbit : instruction.clbits) {
       definitionClbits.push_back(getClbit(clbit));
@@ -1889,13 +1979,7 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
                                                   builder.getF64Type());
       argumentTypes.append(definition->numQubits(),
                            mlir::qc::QubitType::get(builder.getContext()));
-      std::string symbol = instruction.name;
-      if (!gateState.functionNames.insert(symbol).second) {
-        auto& suffix = gateState.nextFunctionSuffix[instruction.name];
-        do {
-          symbol = instruction.name + "_" + std::to_string(suffix++);
-        } while (!gateState.functionNames.insert(symbol).second);
-      }
+      const auto symbol = gateState.uniqueName(instruction.name);
       function = builder.createUnitaryFunction(
           symbol, argumentTypes, [&](mlir::ValueRange arguments) {
             LocalParameters formalParameters;
@@ -1910,7 +1994,8 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
             }
             llvm::SmallVector<mlir::Value> definitionQubits(
                 arguments.drop_front(definitionParameters.size()));
-            std::vector<uint32_t> definitionQubitMap(definitionQubits.size());
+            llvm::SmallVector<uint32_t> definitionQubitMap(
+                definitionQubits.size());
             std::iota(definitionQubitMap.begin(), definitionQubitMap.end(), 0U);
             ImportedVariables gateVariables;
             translateCircuit(builder, *definition, definitionQubitMap, {},
@@ -1919,11 +2004,12 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
                              definitionDepth + 1U, controlFlowDepth,
                              gateVariables);
           });
+      const auto name = builder.getStringAttr(instruction.name);
       if (symbol != instruction.name) {
         function->setAttr(
-            mlir::mqt::MQTDialect::SourceNameAttrHelper::getNameStr(),
-            builder.getStringAttr(instruction.name));
+            mlir::mqt::MQTDialect::SourceNameAttrHelper::getNameStr(), name);
       }
+      function = gateState.internGate(function, name);
       gateState.gates.insert({identity, function});
     }
 
@@ -1954,25 +2040,55 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
     if (!variables.reachable) {
       break;
     }
-    const auto instruction = circuit.instruction(index);
+    auto instruction = circuit.instruction(index, gateState.native);
+    if (gateState.native && instruction.kind == OperationKind::Gate &&
+        !instruction.qubits.empty()) {
+      // Keep the distinct native CU/CU3 signatures instead of decomposing them.
+      if (instruction.standardGate && instruction.name != "cu" &&
+          instruction.name != "cu3") {
+        emitGate(builder, instruction, allQubits, qubitMap, localParameters,
+                 globalParameters);
+        continue;
+      }
+      llvm::SmallVector<mlir::Value> operands;
+      for (const auto& parameter : instruction.parameters) {
+        operands.push_back(mlir::mqt::variantToValue(
+            builder, builder.getLoc(),
+            parameterValue(builder, parameter, localParameters,
+                           globalParameters)));
+      }
+      for (const auto qubit : instruction.qubits) {
+        operands.push_back(getQubit(qubit));
+      }
+      auto function = gateState.opaqueGate(builder, instruction.name, operands);
+      if (!function) {
+        throw std::runtime_error(llvm::toString(function.takeError()));
+      }
+      mlir::func::CallOp::create(builder, builder.getLoc(), *function,
+                                 operands);
+      continue;
+    }
     switch (instruction.kind) {
     case OperationKind::Gate:
       if (instruction.permutation) {
         const auto& pattern = *instruction.permutation;
-        auto& function = gateState.permutations[pattern];
+        auto cached = gateState.permutations.find_as(llvm::ArrayRef(pattern));
+        if (cached == gateState.permutations.end()) {
+          cached = gateState.permutations
+                       .try_emplace(llvm::SmallVector<uint32_t, 0>(
+                           pattern.begin(), pattern.end()))
+                       .first;
+        }
+        auto& function = cached->second;
         if (!function) {
-          std::string name = "permutation";
-          auto& suffix = gateState.nextFunctionSuffix[name];
-          while (!gateState.functionNames.insert(name).second) {
-            name = "permutation_" + std::to_string(suffix++);
-          }
+          const auto name = gateState.uniqueName("permutation");
           llvm::SmallVector<mlir::Type> types(
               pattern.size(), mlir::qc::QubitType::get(builder.getContext()));
           function = builder.createUnitaryFunction(
               name, types, [&](mlir::ValueRange targets) {
                 // Place each requested input at its output position. Track
                 // inverse positions so a cycle takes linear time to lower.
-                std::vector<uint32_t> inputs(pattern.size());
+                llvm::SmallVector<uint32_t> inputs(pattern.size());
                 std::iota(inputs.begin(), inputs.end(), 0U);
                 auto positions = inputs;
                 for (size_t output = 0; output < pattern.size(); ++output) {
@@ -2008,7 +2124,10 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
       for (const auto qubit : instruction.qubits) {
         operands.push_back(getQubit(qubit));
       }
-      builder.barrier(operands);
+      const auto label = instruction.barrierLabel
+                             ? builder.getStringAttr(*instruction.barrierLabel)
+                             : mlir::StringAttr{};
+      mlir::qc::BarrierOp::create(builder, operands, label);
       break;
     }
     case OperationKind::Measure: {
@@ -2059,8 +2178,19 @@ void translateCircuit(mlir::qc::QCProgramBuilder& builder,
                            controlFlowDepth, variables);
       break;
     }
-    case OperationKind::Delay:
-      throw std::runtime_error("Qiskit delay instructions are not supported");
+    case OperationKind::Delay: {
+      const auto& delay = *instruction.delay;
+      mlir::Attribute duration;
+      if (const auto* ticks = std::get_if<uint64_t>(&delay.value)) {
+        duration = builder.getIntegerAttr(builder.getIntegerType(64, false),
+                                          llvm::APInt(64, *ticks));
+      } else {
+        duration = builder.getF64FloatAttr(std::get<double>(delay.value));
+      }
+      mlir::qc::DelayOp::create(builder, getQubit(instruction.qubits.front()),
+                                duration, builder.getStringAttr(delay.unit));
+      break;
+    }
     case OperationKind::Unknown:
       translateDefinition(index, instruction);
       break;
@@ -2076,6 +2206,7 @@ struct ExpansionSummary {
 };
 
 struct ExpansionCountState {
+  bool native = false;
   llvm::DenseMap<uintptr_t, ExpansionSummary> definitions;
   llvm::DenseSet<uintptr_t> activeDefinitions;
   llvm::DenseSet<uintptr_t> materializedGateDefinitions;
@@ -2111,7 +2242,15 @@ expansionSummary(const CircuitReader& circuit, ExpansionCountState& state,
     if (kind != OperationKind::Unknown && kind != OperationKind::ControlFlow) {
       continue;
     }
-    const auto instruction = circuit.instruction(index);
+    const auto instruction = circuit.instruction(index, state.native);
+    if (state.native && instruction.kind == OperationKind::Gate &&
+        !instruction.qubits.empty()) {
+      continue;
+    }
+    if (state.native && instruction.kind == OperationKind::Unknown) {
+      throw std::runtime_error("Native import requires concrete gates; lower "
+                               "annotated operations and instructions first");
+    }
     const bool customGate = instruction.kind == OperationKind::Gate &&
                             !instruction.standardGate &&
                             !instruction.permutation;
@@ -2123,10 +2262,6 @@ expansionSummary(const CircuitReader& circuit, ExpansionCountState& state,
             "instructions");
       }
       const auto identity = circuit.definitionIdentity(index);
-      if (identity == 0U) {
-        throw std::runtime_error("Qiskit instruction '" + instruction.name +
-                                 "' has no circuit definition");
-      }
       if (!state.activeDefinitions.insert(identity).second) {
         throw std::runtime_error(
             "Qiskit instruction definitions contain a cycle");
@@ -2229,14 +2364,14 @@ expansionSummary(const CircuitReader& circuit, ExpansionCountState& state,
   return result;
 }
 
-static void validateCircuit(const CircuitReader& circuit,
-                            const ValidationParameters& localParameters,
-                            const ValidationParameters& freeParameters,
-                            llvm::StringSet<>& parameterNames,
-                            llvm::DenseSet<uintptr_t>& validatedGateDefinitions,
-                            uint32_t rootQubits, uint32_t rootClbits,
-                            size_t definitionDepth, size_t controlFlowDepth,
-                            bool gateDefinition);
+static void validateCircuit(
+    const CircuitReader& circuit, const ValidationParameters& localParameters,
+    const ValidationParameters& freeParameters,
+    ParameterIdentities& parameterNames,
+    llvm::DenseSet<uintptr_t>& validatedGateDefinitions, uint32_t rootQubits,
+    uint32_t rootClbits, size_t definitionDepth, size_t controlFlowDepth,
+    bool gateDefinition, bool native = false,
+    llvm::SetVector<uint32_t>* referencedSites = nullptr);
 
 static void validateExpression(const Expression& expression,
                                const uint32_t rootClbits) {
@@ -2417,9 +2552,10 @@ static void validateTarget(const ClassicalTarget& target,
 static void validateControlFlow(
     const ControlFlowReader& controlFlow, ValidationParameters localParameters,
     const ValidationParameters& freeParameters,
-    llvm::StringSet<>& parameterNames,
+    ParameterIdentities& parameterNames,
     llvm::DenseSet<uintptr_t>& validatedGateDefinitions, uint32_t rootQubits,
-    uint32_t rootClbits, size_t definitionDepth, size_t controlFlowDepth) {
+    uint32_t rootClbits, size_t definitionDepth, size_t controlFlowDepth,
+    bool native) {
   if (controlFlowDepth >= MAX_CONTROL_FLOW_DEPTH) {
     throw std::runtime_error(
         "Qiskit control flow exceeds the nesting limit of 64");
@@ -2484,7 +2620,9 @@ static void validateControlFlow(
         throw std::runtime_error(
             "Qiskit for-loop parameter has invalid symbol metadata");
       }
-      if (!parameterNames.insert(symbol->name).second) {
+      const auto [known, inserted] =
+          parameterNames.try_emplace(symbol->name, symbol->identity);
+      if (!inserted && known->second != symbol->identity) {
         throw std::runtime_error(
             "Qiskit circuit contains distinct parameters with the same name");
       }
@@ -2551,7 +2689,7 @@ static void validateControlFlow(
     }
     validateCircuit(*block, localParameters, freeParameters, parameterNames,
                     validatedGateDefinitions, rootQubits, rootClbits,
-                    definitionDepth, controlFlowDepth + 1U, false);
+                    definitionDepth, controlFlowDepth + 1U, false, native);
   }
 }
 
@@ -2559,7 +2697,7 @@ static void
 validateDefinition(const CircuitReader& circuit, size_t index,
                    const ValidationParameters& localParameters,
                    const ValidationParameters& freeParameters,
-                   llvm::StringSet<>& parameterNames,
+                   ParameterIdentities& parameterNames,
                    llvm::DenseSet<uintptr_t>& validatedGateDefinitions,
                    size_t definitionDepth, size_t controlFlowDepth,
                    bool gateDefinition) {
@@ -2601,11 +2739,12 @@ validateDefinition(const CircuitReader& circuit, size_t index,
 void validateCircuit(const CircuitReader& circuit,
                      const ValidationParameters& localParameters,
                      const ValidationParameters& freeParameters,
-                     llvm::StringSet<>& parameterNames,
+                     ParameterIdentities& parameterNames,
                      llvm::DenseSet<uintptr_t>& validatedGateDefinitions,
                      const uint32_t rootQubits, const uint32_t rootClbits,
                      size_t definitionDepth, size_t controlFlowDepth,
-                     bool gateDefinition) {
+                     bool gateDefinition, bool native,
+                     llvm::SetVector<uint32_t>* referencedSites) {
   const auto variables = circuit.variables();
   if (gateDefinition && !variables.empty()) {
     throw std::runtime_error(
@@ -2618,19 +2757,26 @@ void validateCircuit(const CircuitReader& circuit,
           "initialized local variable");
     }
   }
-  static_cast<void>(validateRegisterLayout(circuitRegisters(circuit, true),
-                                           circuit.numQubits(), "quantum"));
-  static_cast<void>(validateRegisterLayout(circuitRegisters(circuit, false),
-                                           circuit.numClbits(), "classical"));
+  // Captured blocks use explicit operand maps, not register allocation order.
+  if (controlFlowDepth == 0U) {
+    static_cast<void>(validateRegisterLayout(circuitRegisters(circuit, true),
+                                             circuit.numQubits(), "quantum"));
+    static_cast<void>(validateRegisterLayout(circuitRegisters(circuit, false),
+                                             circuit.numClbits(), "classical"));
+  }
   validateParameter(circuit.globalPhase(), localParameters, freeParameters);
 
   for (size_t index = 0; index < circuit.numInstructions(); ++index) {
-    const auto instruction = circuit.instruction(index);
+    const auto instruction = circuit.instruction(index, native);
     for (const auto qubit : instruction.qubits) {
       if (qubit >= circuit.numQubits()) {
         throw std::runtime_error(
             "Qiskit instruction references an invalid qubit");
       }
+    }
+    if (referencedSites != nullptr) {
+      referencedSites->insert(instruction.qubits.begin(),
+                              instruction.qubits.end());
     }
     for (const auto clbit : instruction.clbits) {
       if (clbit >= circuit.numClbits()) {
@@ -2657,6 +2803,24 @@ void validateCircuit(const CircuitReader& circuit,
           "operations");
     }
 
+    if (native && (instruction.kind == OperationKind::Unknown ||
+                   (!instruction.modifiers.empty() &&
+                    (!instruction.standardGate ||
+                     !llvm::all_of(instruction.modifiers,
+                                   [](const GateModifier& modifier) {
+                                     return modifier.kind ==
+                                            GateModifierKind::Control;
+                                   }))))) {
+      throw std::runtime_error("Native import requires concrete gates; lower "
+                               "annotated operations and instructions first");
+    }
+    if (native && instruction.kind == OperationKind::Gate &&
+        !instruction.qubits.empty()) {
+      if (!instruction.clbits.empty()) {
+        throw std::runtime_error("Opaque gates cannot have classical operands");
+      }
+      continue;
+    }
     switch (instruction.kind) {
     case OperationKind::Gate:
       if (instruction.permutation) {
@@ -2665,7 +2829,7 @@ void validateCircuit(const CircuitReader& circuit,
         if (!instruction.clbits.empty() || !instruction.parameters.empty()) {
           throw std::runtime_error("Qiskit permutation has an invalid arity");
         }
-        std::vector<bool> seen(pattern.size(), false);
+        llvm::SmallBitVector seen(pattern.size());
         for (const auto input : pattern) {
           if (input >= pattern.size() || seen[input]) {
             throw std::runtime_error("Qiskit permutation must be a bijection");
@@ -2779,13 +2943,19 @@ void validateCircuit(const CircuitReader& circuit,
     }
     case OperationKind::ControlFlow: {
       const auto controlFlow = circuit.controlFlow(index);
+      if (referencedSites != nullptr) {
+        const auto sites = controlFlow->qubitMap();
+        referencedSites->insert(sites.begin(), sites.end());
+      }
       validateControlFlow(*controlFlow, localParameters, freeParameters,
                           parameterNames, validatedGateDefinitions, rootQubits,
-                          rootClbits, definitionDepth, controlFlowDepth);
+                          rootClbits, definitionDepth, controlFlowDepth,
+                          native);
       break;
     }
     case OperationKind::Delay:
-      throw std::runtime_error("Qiskit delay instructions are not supported");
+      requireArity(instruction, 1, 0);
+      break;
     }
   }
 }
@@ -2808,12 +2978,13 @@ static void validateGeneratedControlFlow(mlir::Operation* operation,
   }
 }
 
-mlir::QCProgram importCircuit(const nb::handle circuit) {
+mlir::QCProgram importCircuit(const nb::handle circuit, const bool native,
+                              const bool ignoreLayout) {
   auto translation = selectTranslation();
   auto view = translation->openCircuit(circuit);
   const auto freeParameters = view->parameters();
   ValidationParameters freeParameterSymbols;
-  llvm::StringSet<> parameterNames;
+  ParameterIdentities parameterNames;
   ParameterGroupRegistry parameterGroups;
   for (const auto& parameter : freeParameters) {
     const auto* symbol = parameter.getSymbol();
@@ -2821,7 +2992,7 @@ mlir::QCProgram importCircuit(const nb::handle circuit) {
       throw std::runtime_error(
           "Qiskit circuit returned an invalid free parameter");
     }
-    if (!parameterNames.insert(symbol->name).second) {
+    if (!parameterNames.try_emplace(symbol->name, symbol->identity).second) {
       throw std::runtime_error(
           "Qiskit circuit contains distinct parameters with the same name");
     }
@@ -2838,18 +3009,21 @@ mlir::QCProgram importCircuit(const nb::handle circuit) {
   }
 
   ExpansionCountState expansion;
+  expansion.native = native;
   auto expanded = expansionSummary(*view, expansion);
   addExpandedOperations(expanded.operations,
                         expansion.materializedDefinitionOperations);
   llvm::DenseSet<uintptr_t> validatedGateDefinitions;
+  llvm::SetVector<uint32_t> referencedSites;
   validateCircuit(*view, {}, freeParameterSymbols, parameterNames,
                   validatedGateDefinitions, view->numQubits(),
-                  view->numClbits(), 0U, 0U, false);
+                  view->numClbits(), 0U, 0U, false, native,
+                  native ? &referencedSites : nullptr);
   const auto quantumRegisters = circuitRegisters(*view, true);
   const auto classicalRegisters = circuitRegisters(*view, false);
   for (const auto& reg :
        llvm::concat<const Register>(quantumRegisters, classicalRegisters)) {
-    if (!parameterNames.insert(reg.name).second) {
+    if (!parameterNames.try_emplace(reg.name, std::nullopt).second) {
       throw std::runtime_error(
           "Qiskit circuit requires unique parameter and register names");
     }
@@ -2860,7 +3034,7 @@ mlir::QCProgram importCircuit(const nb::handle circuit) {
       classicalRegisters, view->numClbits(), "classical");
 
   auto context = mlir::createCompilerContext();
-  const auto layout = view->layout();
+  const auto layout = ignoreLayout ? std::nullopt : view->layout();
   mlir::qc::QCProgramBuilder builder(context.get());
   builder.initialize();
   auto function = llvm::cast<mlir::func::FuncOp>(
@@ -2906,15 +3080,22 @@ mlir::QCProgram importCircuit(const nb::handle circuit) {
 
   llvm::SmallVector<mlir::Value> qubits;
   qubits.reserve(view->numQubits());
-  if (looseQubits != 0U) {
-    const auto loose =
-        builder.allocQubitRegister(static_cast<int64_t>(looseQubits));
-    llvm::append_range(qubits, loose.qubits);
-  }
-  for (const auto& reg : quantumRegisters) {
-    const auto allocated = builder.allocQubitRegister(
-        static_cast<int64_t>(reg.bits.size()), reg.name);
-    llvm::append_range(qubits, allocated.qubits);
+  if (native) {
+    qubits.resize(view->numQubits());
+    for (const auto site : referencedSites) {
+      qubits[site] = builder.staticQubit(site);
+    }
+  } else {
+    if (looseQubits != 0U) {
+      const auto loose =
+          builder.allocQubitRegister(static_cast<int64_t>(looseQubits));
+      llvm::append_range(qubits, loose.qubits);
+    }
+    for (const auto& reg : quantumRegisters) {
+      const auto allocated = builder.allocQubitRegister(
+          static_cast<int64_t>(reg.bits.size()), reg.name);
+      llvm::append_range(qubits, allocated.qubits);
+    }
   }
 
   llvm::SmallVector<ClassicalBitRef> classicalBits;
@@ -2943,6 +3124,7 @@ mlir::QCProgram importCircuit(const nb::handle circuit) {
   std::iota(clbitMap.begin(), clbitMap.end(), 0U);
   ImportedVariables variables;
   GateImportState gateState;
+  gateState.native = native;
   gateState.functionNames.insert(function.getName());
   translateCircuit(builder, *view, qubitMap, clbitMap, qubitMap, clbitMap,
                    qubits, classicalBits, {}, globalParameters, gateState, 0U,

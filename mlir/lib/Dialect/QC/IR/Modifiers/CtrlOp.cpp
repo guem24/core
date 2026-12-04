@@ -218,22 +218,16 @@ void CtrlOp::build(OpBuilder& odsBuilder, OperationState& odsState,
 }
 
 LogicalResult CtrlOp::verify() {
-  if (failed(detail::verifyModifierBody(getOperation(), *getBody()))) {
-    return failure();
-  }
+  return detail::verifyModifierBody(getOperation(), *getBody());
+}
 
-  SmallPtrSet<Value, 4> uniqueQubits;
-  for (auto qubit : getQubits()) {
-    if (!uniqueQubits.insert(qubit).second) {
-      return emitOpError("duplicate qubit found");
-    }
-  }
-
-  return success();
+void CtrlOp::getLoweringPatterns(RewritePatternSet& results,
+                                 MLIRContext* context) {
+  results.add<MergeNestedCtrl, ReduceCtrl>(context);
+  getCanonicalizationPatterns(results, context);
 }
 
 void CtrlOp::getCanonicalizationPatterns(RewritePatternSet& results,
                                          MLIRContext* context) {
-  results.add<MergeNestedCtrl, ReduceCtrl, EraseEmptyCtrl, DropUnusedTargets>(
-      context);
+  results.add<EraseEmptyCtrl, DropUnusedTargets>(context);
 }

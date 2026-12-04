@@ -16,6 +16,8 @@
 #include "dd/RealNumber.hpp"
 #include "dd/RealNumberUniqueTable.hpp"
 
+#include "support/TestSupport.hpp"
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -28,11 +30,14 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
-#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <unordered_set>
 #include <vector>
+
+using mqt::test::errorCode;
+using mqt::test::value;
 
 using namespace dd;
 
@@ -41,7 +46,9 @@ namespace {
 class CNTest : public testing::Test {
 protected:
   const fp savedTolerance = RealNumber::eps;
-  void TearDown() override { ComplexNumbers::setTolerance(savedTolerance); }
+  void TearDown() override {
+    value(ComplexNumbers::setTolerance(savedTolerance));
+  }
 
   MemoryManager mm{MemoryManager::create<RealNumber>()};
   RealNumberUniqueTable ut{mm};
@@ -58,8 +65,9 @@ TEST_F(CNTest, RejectsInvalidTolerance) {
            std::numeric_limits<fp>::infinity(),
            std::numeric_limits<fp>::quiet_NaN(),
        }) {
-    EXPECT_THROW(ComplexNumbers::setTolerance(tolerance),
-                 std::invalid_argument);
+    EXPECT_EQ(
+        errorCode([&] { return ComplexNumbers::setTolerance(tolerance); }),
+        std::errc::invalid_argument);
     EXPECT_EQ(RealNumber::eps, savedTolerance);
   }
 }
@@ -180,7 +188,7 @@ TEST_F(CNTest, ToleranceChangesPreserveNearestLookup) {
   auto* second = ut.lookup(0.25 + (4 * RealNumber::eps));
   ASSERT_NE(first, second);
   RealNumber::mark(first);
-  ComplexNumbers::setTolerance(RealNumber::eps * 16);
+  value(ComplexNumbers::setTolerance(RealNumber::eps * 16));
   EXPECT_EQ(ut.lookup(second->value), second);
   EXPECT_EQ(ut.lookup(first->value), first);
   EXPECT_TRUE(RealNumber::isMarked(first));
@@ -192,7 +200,7 @@ TEST_F(CNTest, ToleranceChangesPreserveNearestLookup) {
            1e-6,
            1e-3,
        }) {
-    ComplexNumbers::setTolerance(tolerance);
+    value(ComplexNumbers::setTolerance(tolerance));
     for (const fp value : {
              0.25,
              std::nextafter(0.25, 0.),
@@ -245,6 +253,42 @@ TEST(DDComplexTest, LowestFractions) {
               ::testing::Pair(1, 1));
 }
 
+TEST(DDComplexTest, ParsesFiniteSerializedComponents) {
+  for (const auto& [real, imaginary, expected] :
+       std::to_array<std::tuple<const char*, const char*, ComplexValue>>({
+           {"", "", {}},
+           {"+1.25", "", {1.25}},
+           {"-2.5e-3", "", {-0.0025}},
+           {"", "i", {0., 1.}},
+           {"", "I", {0., 1.}},
+           {"", "+i", {0., 1.}},
+           {"", "+I", {0., 1.}},
+           {"", "-i", {0., -1.}},
+           {"", "-I", {0., -1.}},
+           {"0.5", "+i", {0.5, 1.}},
+           {"0.5", "-I", {0.5, -1.}},
+           {"0.5", "", {0.5, 0.}},
+           {"", "-2.5e+3i", {0., -2500.}},
+           {"-0", " - 0i", {-0., -0.}},
+           {"1.25", " - 2.5e-3i", {1.25, -0.0025}},
+           {"0e-400", "", {}},
+           {
+               "4.9406564584124654e-324",
+               "",
+               {std::numeric_limits<fp>::denorm_min()},
+           },
+       })) {
+    SCOPED_TRACE(::testing::Message() << real << ": " << imaginary);
+    ComplexValue parsed;
+    MQT_ASSERT_SUCCESS(parsed.fromString(real, imaginary));
+    EXPECT_DOUBLE_EQ(parsed.r, expected.r);
+    EXPECT_DOUBLE_EQ(parsed.i, expected.i);
+    EXPECT_EQ(std::fpclassify(parsed.r), std::fpclassify(expected.r));
+    EXPECT_EQ(std::signbit(parsed.r), std::signbit(expected.r));
+    EXPECT_EQ(std::signbit(parsed.i), std::signbit(expected.i));
+  }
+}
+
 TEST_F(CNTest, NumberPrintingToString) {
   auto const imag = cn.lookup(0., 1.);
   auto const imagStr = imag.toString(false);
@@ -263,6 +307,8 @@ TEST_F(CNTest, NumberPrintingToString) {
 }
 
 TEST(DDComplexTest, NumberPrintingFormatted) {
+  EXPECT_EQ(ComplexValue::toString(0.123456789, 0., true, 3), "0.123");
+  EXPECT_EQ(ComplexValue::toString(0.123456789, 0., false, 0), "0.1");
   using Case = std::tuple<fp, const char*, const char*>;
   constexpr std::array cases{
       Case{0.0, "0", "+0i"},
@@ -290,11 +336,11 @@ TEST(DDComplexTest, NumberPrintingFormatted) {
 
   for (const auto& [value, real, imaginary] : cases) {
     SCOPED_TRACE(value);
-    std::string ssStorage;
-    llvm::raw_string_ostream ss(ssStorage);
+    std::string buffer;
+    llvm::raw_string_ostream ss(buffer);
     ComplexValue::printFormatted(ss, value, false);
     EXPECT_STREQ(ss.str().c_str(), real);
-    ssStorage.clear();
+    buffer.clear();
     ComplexValue::printFormatted(ss, value, true);
     EXPECT_STREQ(ss.str().c_str(), imaginary);
   }
@@ -481,23 +527,18 @@ TEST(DDComplexTest, ScalarComplexDivisorsPreserveRange) {
 
 TEST(DDComplexTest, ComplexTextRejectsUnrepresentableValues) {
   ComplexValue value;
-  EXPECT_THROW(value.fromString("1e-400", ""), std::out_of_range);
-  EXPECT_THROW(value.fromString("", "1e400i"), std::out_of_range);
-  EXPECT_THROW(value.fromString("invalid", ""), std::invalid_argument);
-}
-
-TEST(DDComplexTest, ParsesImaginaryUnits) {
-  for (const auto* imaginary : {"i", "I", "+i", "+I", "-i", "-I"}) {
-    SCOPED_TRACE(imaginary);
-    ComplexValue value;
-    value.fromString("0.5", imaginary);
-    EXPECT_EQ(value.r, 0.5);
-    EXPECT_EQ(value.i, *imaginary == '-' ? -1. : 1.);
+  for (const auto* real : {"invalid", "nan", "inf"}) {
+    SCOPED_TRACE(real);
+    EXPECT_EQ(errorCode([&] { return value.fromString(real, ""); }),
+              std::errc::invalid_argument);
   }
-  ComplexValue value;
-  value.fromString("0.5", "");
-  EXPECT_EQ(value.r, 0.5);
-  EXPECT_EQ(value.i, 0.);
+  for (const auto* real : {"1e-400", "1e400"}) {
+    SCOPED_TRACE(real);
+    EXPECT_EQ(errorCode([&] { return value.fromString(real, ""); }),
+              std::errc::result_out_of_range);
+  }
+  EXPECT_EQ(errorCode([&] { return value.fromString("", "1e400i"); }),
+            std::errc::result_out_of_range);
 }
 
 TEST(DDComplexTest, ParsesFiniteSerializedNumbers) {
@@ -509,15 +550,13 @@ TEST(DDComplexTest, ParsesFiniteSerializedNumbers) {
        }) {
     SCOPED_TRACE(value);
     ComplexValue parsed;
-    parsed.fromString(
+    MQT_ASSERT_SUCCESS(parsed.fromString(
         ComplexValue::toString(value, 0., false,
                                std::numeric_limits<fp>::max_digits10),
-        "");
+        ""));
     EXPECT_EQ(parsed.r, value);
     EXPECT_EQ(parsed.i, 0.);
   }
-  EXPECT_EQ(ComplexValue::toString(0.123456789, 0., false, 0), "0.1");
-  EXPECT_EQ(ComplexValue::toString(0.123456789, 0., true, 3), "0.123");
 }
 
 TEST(DDComplexTest, SerializedNumbersIgnoreNumericLocale) {
@@ -530,7 +569,7 @@ TEST(DDComplexTest, SerializedNumbersIgnoreNumericLocale) {
   }
   EXPECT_EQ(ComplexValue::toString(0.125, -0.375, false), "0.125-0.375i");
   ComplexValue parsed;
-  parsed.fromString("0.125", "-0.375i");
+  MQT_ASSERT_SUCCESS(parsed.fromString("0.125", "-0.375i"));
   EXPECT_EQ(parsed.r, 0.125);
   EXPECT_EQ(parsed.i, -0.375);
 }

@@ -17,12 +17,14 @@
 #include "mqt/Dialect/QC/Builder/QCProgramBuilder.h"
 #include "mqt/Dialect/QC/IR/QCDialect.h"
 #include "mqt/Dialect/QC/IR/QCOps.h"
+#include "mqt/Dialect/QC/Translation/MeasurementStores.h"
 #include "mqt/Dialect/QCO/QCOUtils.h"
 #include "mqt/Dialect/QCO/Utils/DDFunctionality.h"
+#include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Support/Passes.h"
 #include "mqt/Target/OpenQASM/Frontend.h"
 #include "mqt/Target/OpenQASM/TranslateOpenQASMToQC.h"
-#include "mqt/Target/OpenQASM/TranslateQCToOpenQASM3.h"
+#include "mqt/Target/OpenQASM/TranslateQCToOpenQASM.h"
 
 #include "gtest/gtest.h"
 
@@ -48,6 +50,7 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
@@ -71,7 +74,17 @@ static DialectRegistry emissionDialects() {
   return registry;
 }
 
-static void expectOneSample(ModuleOp moduleOp, StringRef expected = "1") {
+static void expectOneSample(ModuleOp moduleOp, StringRef expected = "1",
+                            bool sampleQubits = false) {
+  if (sampleQubits) {
+    // Output-free sources may acquire unused implicit classical outputs.
+    auto entry = moduleOp.lookupSymbol<func::FuncOp>("main");
+    cast<func::ReturnOp>(entry.getBody().front().getTerminator())
+        .getOperandsMutable()
+        .clear();
+    entry.removeResAttrsAttr();
+    entry.setFunctionType(FunctionType::get(moduleOp.getContext(), {}, {}));
+  }
   PassManager manager(moduleOp.getContext());
   manager.addPass(createQCToQCO());
   ASSERT_TRUE(succeeded(manager.run(moduleOp)));
@@ -92,6 +105,76 @@ h q[0];
 ctrl @ x q[0], q[1];
 bit[2] c = measure q;
 )qasm";
+
+TEST(OpenQASM3EmissionTest, PreservesOpaqueGateSignatureAndOperands) {
+  MLIRContext context(emissionDialects());
+  auto moduleOp = qc::translateOpenQASMToQC(
+      "OPENQASM 2.0; opaque hop(theta) a,b; qreg q[2]; hop(0.125) q[1],q[0];",
+      &context);
+  ASSERT_TRUE(moduleOp);
+  auto gate = moduleOp->lookupSymbol<func::FuncOp>("hop");
+  ASSERT_TRUE(gate);
+  EXPECT_TRUE(gate.isPrivate());
+  EXPECT_TRUE(gate.isExternal());
+  ASSERT_EQ(gate.getNumArguments(), 3);
+  EXPECT_TRUE(gate.getArgumentTypes()[0].isF64());
+  EXPECT_TRUE(isa<qc::QubitType>(gate.getArgumentTypes()[1]));
+  EXPECT_TRUE(isa<qc::QubitType>(gate.getArgumentTypes()[2]));
+  auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
+  ASSERT_TRUE(succeeded(emitted));
+  EXPECT_NE(emitted->find("hop(0.125) q[1], q[0];"), std::string::npos);
+  EXPECT_EQ(emitted->find("gate hop"), std::string::npos);
+}
+
+TEST(OpenQASM3EmissionTest, ValidatesExternalGateNames) {
+  for (const auto* declarations : {
+           "func.func private @a(!qc.qubit) attributes {mqt.source_name = "
+           "\"pulse\"} "
+           "func.func private @b(f64, !qc.qubit) attributes {mqt.source_name = "
+           "\"pulse\"}",
+           "func.func private @x(f64, !qc.qubit)",
+           "func.func private @a(!qc.qubit) attributes {mqt.source_name = "
+           "\"if\"}",
+       }) {
+    SCOPED_TRACE(declarations);
+    MLIRContext context(emissionDialects());
+    auto moduleOp = parseSourceString<ModuleOp>(
+        std::string("module { ") + declarations +
+            " func.func @main() attributes {mqt.entry_point} { return } }",
+        &context);
+    ASSERT_TRUE(moduleOp);
+    EXPECT_TRUE(failed(qc::translateQCToOpenQASM3(std::move(moduleOp))));
+  }
+  MLIRContext context(emissionDialects());
+  auto moduleOp = parseSourceString<ModuleOp>(R"mlir(module {
+    func.func private @x(!qc.qubit)
+    func.func @main() attributes {mqt.entry_point} {
+      %q = qc.static 0 : !qc.qubit
+      func.call @x(%q) : (!qc.qubit) -> ()
+      return
+    }
+  })mlir",
+                                              &context);
+  ASSERT_TRUE(moduleOp);
+  EXPECT_TRUE(succeeded(qc::translateQCToOpenQASM3(std::move(moduleOp))));
+}
+
+TEST(OpenQASM3EmissionTest, RejectsOpaqueNameUsedByGeneratedGate) {
+  MLIRContext context(emissionDialects());
+  auto moduleOp = parseSourceString<ModuleOp>(R"mlir(module {
+    func.func private @ecr(!qc.qubit)
+    func.func @main() attributes {mqt.entry_point} {
+      %a = qc.static 0 : !qc.qubit
+      %b = qc.static 1 : !qc.qubit
+      func.call @ecr(%a) : (!qc.qubit) -> ()
+      qc.ecr %a, %b : !qc.qubit, !qc.qubit
+      return
+    }
+  })mlir",
+                                              &context);
+  ASSERT_TRUE(moduleOp);
+  EXPECT_TRUE(failed(qc::translateQCToOpenQASM3(std::move(moduleOp))));
+}
 
 TEST(OpenQASM3EmissionTest, PreservesIndexCastBitPatterns) {
   constexpr llvm::StringLiteral source = R"mlir(module {
@@ -187,7 +270,7 @@ TEST(OpenQASM3EmissionTest, PreservesOverflowingIndexArithmetic) {
     ASSERT_TRUE(succeeded(emitted));
     auto restored = qc::translateOpenQASMToQC(*emitted, &context);
     ASSERT_TRUE(restored) << *emitted;
-    expectOneSample(*restored);
+    expectOneSample(*restored, "1", true);
   }
 }
 
@@ -276,10 +359,11 @@ TEST(OpenQASM3EmissionTest, EmitsStrictPortableBellProgram) {
       succeeded(qc::translateQCToOpenQASM3(std::move(moduleOp), stream)));
   stream.flush();
   EXPECT_EQ(streamedSource, *source);
-  EXPECT_TRUE(source->starts_with("OPENQASM 3.1;\n"));
+  EXPECT_TRUE(source->starts_with("OPENQASM 3;\n"));
   EXPECT_NE(source->find("include \"stdgates.inc\";"), std::string::npos);
   EXPECT_NE(source->find("cx q[0], q[1];"), std::string::npos);
-  EXPECT_NE(source->find("output bit[2] c;"), std::string::npos);
+  EXPECT_NE(source->find("bit[2] c;"), std::string::npos);
+  EXPECT_EQ(source->find("output "), std::string::npos);
   EXPECT_TRUE(openqasm::frontend::analyzeOpenQASM(
       *source, openqasm::frontend::GatePolicy::Strict));
   EXPECT_TRUE(qc::translateOpenQASMToQC(*source, &context));
@@ -329,15 +413,16 @@ ctrl(2) @ z q[0], q[1], q[2];
   manager.addPass(createQCToQCO());
   ASSERT_TRUE(succeeded(manager.run(*original)));
   ASSERT_TRUE(succeeded(manager.run(*restored)));
-  dd::Package package(3);
+  auto packageOwner = llvm::cantFail(dd::Package::create(3));
+  auto& package = *packageOwner;
   auto expected =
       qco::buildFunctionality(mlir::mqt::getEntryPoint(*original), package);
   ASSERT_TRUE(succeeded(expected));
-  const auto expectedMatrix = dd::getMatrix(*expected, 3);
+  const auto expectedMatrix = llvm::cantFail(dd::getMatrix(*expected, 3));
   auto actual =
       qco::buildFunctionality(mlir::mqt::getEntryPoint(*restored), package);
   ASSERT_TRUE(succeeded(actual));
-  const auto actualMatrix = dd::getMatrix(*actual, 3);
+  const auto actualMatrix = llvm::cantFail(dd::getMatrix(*actual, 3));
   for (size_t row = 0; row < 8; ++row) {
     for (size_t column = 0; column < 8; ++column) {
       EXPECT_NEAR(
@@ -697,7 +782,7 @@ TEST(OpenQASM3EmissionTest, PreservesGroupedMeasurementRegisterAndBitOrder) {
   auto emitted =
       qc::translateQCToOpenQASM3(OwningOpRef<ModuleOp>(moduleOp->clone()));
   ASSERT_TRUE(succeeded(emitted));
-  EXPECT_NE(emitted->find("output bit[2] result;"), std::string::npos);
+  EXPECT_NE(emitted->find("bit[2] result;"), std::string::npos);
   EXPECT_EQ(emitted->find("_mqt_b"), std::string::npos) << *emitted;
   auto restored = qc::translateOpenQASMToQC(*emitted, &context);
   ASSERT_TRUE(restored) << *emitted;
@@ -733,6 +818,196 @@ TEST(OpenQASM3EmissionTest, KeepsTemporariesForConflictingMeasurementStores) {
   ASSERT_TRUE(restored) << *emitted;
   expectOneSample(*moduleOp, "01");
   expectOneSample(*restored, "01");
+}
+
+TEST(OpenQASM3EmissionTest, ReusesMeasurementBitForControlFlow) {
+  constexpr llvm::StringLiteral source = R"mlir(module {
+    func.func @main() -> !cbit.reg<2> attributes {mqt.entry_point} {
+      %zero = arith.constant 0 : index
+      %one = arith.constant 1 : index
+      %q = qc.alloc : !qc.qubit
+      %other = qc.alloc : !qc.qubit
+      %bits = cbit.alloc(#cbit.init<zero>) : !cbit.reg<2>
+      qc.x %q : !qc.qubit
+      %measured = qc.measure %q : !qc.qubit -> i1
+      cbit.store %measured, %bits[%zero] : !cbit.reg<2>
+      scf.if %measured { qc.x %other : !qc.qubit }
+      %last = qc.measure %other : !qc.qubit -> i1
+      cbit.store %last, %bits[%one] : !cbit.reg<2>
+      qc.dealloc %q : !qc.qubit
+      qc.dealloc %other : !qc.qubit
+      return %bits : !cbit.reg<2>
+    }
+  })mlir";
+  MLIRContext context(emissionDialects());
+  auto moduleOp = parseSourceString<ModuleOp>(source, &context);
+  ASSERT_TRUE(moduleOp);
+  auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
+  ASSERT_TRUE(succeeded(emitted));
+  EXPECT_EQ(emitted->find("_mqt_b"), std::string::npos) << *emitted;
+  EXPECT_EQ(emitted->find("output "), std::string::npos) << *emitted;
+  auto restored = qc::translateOpenQASMToQC(*emitted, &context);
+  ASSERT_TRUE(restored) << *emitted;
+  expectOneSample(*restored, "11");
+}
+
+TEST(OpenQASM3EmissionTest, OmitsOnlyOverwrittenRegisterInitialization) {
+  for (const auto mode : {0, 1, 2}) {
+    SCOPED_TRACE(mode);
+    std::string source = R"mlir(module {
+      func.func @main() -> !cbit.reg<2> attributes {mqt.entry_point} {
+        %zero = arith.constant 0 : index
+        %one = arith.constant 1 : index
+        %q = qc.static 0 : !qc.qubit
+        %bits = cbit.alloc(#cbit.init<zero>) {mqt.register_name = "c"}
+            : !cbit.reg<2>
+    )mlir";
+    if (mode == 2) {
+      source += R"mlir(
+        %initial = cbit.load %bits[%one] : !cbit.reg<2>
+        scf.if %initial { qc.x %q : !qc.qubit }
+      )mlir";
+    }
+    source += R"mlir(
+        %measured = qc.measure %q : !qc.qubit -> i1
+        cbit.store %measured, %bits[%zero] : !cbit.reg<2>
+    )mlir";
+    if (mode != 1) {
+      source += "cbit.store %measured, %bits[%one] : !cbit.reg<2>";
+    }
+    source += "return %bits : !cbit.reg<2> } }";
+    MLIRContext context(emissionDialects());
+    auto moduleOp = parseSourceString<ModuleOp>(source, &context);
+    ASSERT_TRUE(moduleOp);
+    auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
+    ASSERT_TRUE(succeeded(emitted));
+    EXPECT_EQ(emitted->find("c = \"00\";") == std::string::npos, mode == 0)
+        << *emitted;
+    auto restored = qc::translateOpenQASMToQC(*emitted, &context);
+    ASSERT_TRUE(restored) << *emitted;
+    expectOneSample(*restored, "00");
+  }
+}
+
+TEST(OpenQASM3EmissionTest, InlinesAdjacentRegisterConditions) {
+  MLIRContext context;
+  auto moduleOp = qc::translateOpenQASMToQC(
+      "OPENQASM 3; include \"stdgates.inc\"; bit[2] flag; bit[2] out; "
+      "x $3; flag[0] = measure $0; flag[1] = measure $3; "
+      "if (flag == 2) { x $4; } else { x $2; } "
+      "out[0] = measure $4; out[1] = measure $2;",
+      &context);
+  ASSERT_TRUE(moduleOp);
+  auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
+  ASSERT_TRUE(succeeded(emitted));
+  EXPECT_EQ(emitted->find("output "), std::string::npos) << *emitted;
+  EXPECT_EQ(emitted->find("_mqt_v"), std::string::npos) << *emitted;
+  EXPECT_NE(emitted->find("flag == 2"), std::string::npos) << *emitted;
+  auto restored = qc::translateOpenQASMToQC(*emitted, &context);
+  ASSERT_TRUE(restored) << *emitted;
+  expectOneSample(*restored, "0110");
+}
+
+TEST(OpenQASM3EmissionTest, KeepsMeasuredSnapshotWhenRegisterEscapes) {
+  for (const bool escapes : {false, true}) {
+    SCOPED_TRACE(escapes);
+    std::string source = R"mlir(module {
+      func.func private @retain(!cbit.reg<1>)
+      func.func private @mutate_retained()
+      func.func @main() -> !cbit.reg<1> attributes {mqt.entry_point} {
+        %zero = arith.constant 0 : index
+        %q = qc.alloc : !qc.qubit
+        %bits = cbit.alloc(#cbit.init<zero>) : !cbit.reg<1>
+    )mlir";
+    if (escapes) {
+      source += "func.call @retain(%bits) : (!cbit.reg<1>) -> ()";
+    }
+    source += R"mlir(
+        %measured = qc.measure %q : !qc.qubit -> i1
+        cbit.store %measured, %bits[%zero] : !cbit.reg<1>
+        func.call @mutate_retained() : () -> ()
+        scf.if %measured { qc.x %q : !qc.qubit }
+        qc.dealloc %q : !qc.qubit
+        return %bits : !cbit.reg<1>
+      }
+    })mlir";
+    MLIRContext context(emissionDialects());
+    auto moduleOp = parseSourceString<ModuleOp>(source, &context);
+    ASSERT_TRUE(moduleOp);
+    auto function = moduleOp->lookupSymbol<func::FuncOp>("main");
+    EXPECT_EQ(qc::findMeasurementStores(function).empty(), escapes);
+  }
+}
+
+TEST(OpenQASM3EmissionTest, ReusesMeasurementAcrossOpaqueQuantumCalls) {
+  constexpr llvm::StringLiteral source = R"mlir(module {
+    func.func private @opaque_x(!qc.qubit) attributes {mqt.source_name = "x"}
+    func.func @main() -> !cbit.reg<1> attributes {mqt.entry_point} {
+      %zero = arith.constant 0 : index
+      %q = qc.static 3 : !qc.qubit
+      %other = qc.static 4 : !qc.qubit
+      %bits = cbit.alloc(#cbit.init<zero>) : !cbit.reg<1>
+      %measured = qc.measure %q : !qc.qubit -> i1
+      cbit.store %measured, %bits[%zero] : !cbit.reg<1>
+      scf.if %measured { func.call @opaque_x(%other) : (!qc.qubit) -> () }
+      return %bits : !cbit.reg<1>
+    }
+  })mlir";
+  MLIRContext context(emissionDialects());
+  auto moduleOp = parseSourceString<ModuleOp>(source, &context);
+  ASSERT_TRUE(moduleOp);
+  auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
+  ASSERT_TRUE(succeeded(emitted));
+  EXPECT_EQ(emitted->find("output "), std::string::npos) << *emitted;
+  EXPECT_EQ(emitted->find("_mqt_b"), std::string::npos) << *emitted;
+}
+
+TEST(OpenQASM3EmissionTest, KeepsMeasuredSnapshotAcrossNestedWrites) {
+  for (const bool nestedWrite : {false, true}) {
+    SCOPED_TRACE(nestedWrite);
+    std::string source = R"mlir(module {
+      func.func @main() -> !cbit.reg<2> attributes {mqt.entry_point} {
+        %zero = arith.constant 0 : index
+        %one = arith.constant 1 : index
+        %false = arith.constant false
+        %true = arith.constant true
+        %q = qc.alloc : !qc.qubit
+        %other = qc.alloc : !qc.qubit
+        %bits = cbit.alloc(#cbit.init<zero>) {mqt.register_name = "result"}
+            : !cbit.reg<2>
+        qc.x %q : !qc.qubit
+        %measured = qc.measure %q : !qc.qubit -> i1
+        cbit.store %measured, %bits[%zero] : !cbit.reg<2>
+        %condition = arith.xori %measured, %false : i1
+    )mlir";
+    if (nestedWrite) {
+      source += "scf.if %true {";
+    }
+    source += "cbit.store %false, %bits[%zero] : !cbit.reg<2>";
+    if (nestedWrite) {
+      source += '}';
+    }
+    source += R"mlir(
+        scf.if %condition { qc.x %other : !qc.qubit }
+        %last = qc.measure %other : !qc.qubit -> i1
+        cbit.store %last, %bits[%one] : !cbit.reg<2>
+        qc.dealloc %q : !qc.qubit
+        qc.dealloc %other : !qc.qubit
+        return %bits : !cbit.reg<2>
+      }
+    })mlir";
+    MLIRContext context(emissionDialects());
+    auto moduleOp = parseSourceString<ModuleOp>(source, &context);
+    ASSERT_TRUE(moduleOp);
+    auto emitted =
+        qc::translateQCToOpenQASM3(OwningOpRef<ModuleOp>(moduleOp->clone()));
+    ASSERT_TRUE(succeeded(emitted));
+    EXPECT_NE(emitted->find("_mqt_b"), std::string::npos) << *emitted;
+    auto restored = qc::translateOpenQASMToQC(*emitted, &context);
+    ASSERT_TRUE(restored) << *emitted;
+    expectOneSample(*moduleOp, "10");
+    expectOneSample(*restored, "10");
+  }
 }
 
 TEST(OpenQASM3EmissionTest, PreservesStaleClassicalSnapshots) {
@@ -819,11 +1094,11 @@ real = 3.0;
   auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
 
   ASSERT_TRUE(succeeded(emitted));
-  EXPECT_NE(emitted->find("output bit[1] measured;"), std::string::npos);
-  EXPECT_NE(emitted->find("output bit[1] vector;"), std::string::npos);
-  EXPECT_NE(emitted->find("output bool _mqt_out"), std::string::npos);
-  EXPECT_NE(emitted->find("output int _mqt_out"), std::string::npos);
-  EXPECT_NE(emitted->find("output float _mqt_out"), std::string::npos);
+  EXPECT_NE(emitted->find("bit[1] measured;"), std::string::npos);
+  EXPECT_NE(emitted->find("bit[1] vector;"), std::string::npos);
+  EXPECT_NE(emitted->find("bool _mqt_out"), std::string::npos);
+  EXPECT_NE(emitted->find("int _mqt_out"), std::string::npos);
+  EXPECT_NE(emitted->find("float _mqt_out"), std::string::npos);
   EXPECT_EQ(emitted->find("output uint "), std::string::npos);
   EXPECT_TRUE(qc::translateOpenQASMToQC(*emitted, &context)) << *emitted;
 }
@@ -844,7 +1119,7 @@ r = measure q;
 
   ASSERT_TRUE(succeeded(emitted));
   EXPECT_NE(emitted->find("gate r("), std::string::npos);
-  EXPECT_NE(emitted->find("output bit[1] _mqt_out0;"), std::string::npos);
+  EXPECT_NE(emitted->find("bit[1] _mqt_out0;"), std::string::npos);
   EXPECT_TRUE(openqasm::frontend::analyzeOpenQASM(
       *emitted, openqasm::frontend::GatePolicy::Strict))
       << *emitted;
@@ -1261,6 +1536,7 @@ module {
   auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
 
   ASSERT_TRUE(succeeded(emitted));
+  EXPECT_TRUE(emitted->starts_with("OPENQASM 3.1;\n"));
   EXPECT_NE(emitted->find("switch (1)"), std::string::npos);
   EXPECT_NE(emitted->find("case 1 {"), std::string::npos);
   EXPECT_NE(emitted->find("default {"), std::string::npos);
@@ -1424,15 +1700,16 @@ TEST(OpenQASM3EmissionTest, CapturesFinalParametersInCompositeGates) {
   manager.addPass(createQCToQCO());
   ASSERT_TRUE(succeeded(manager.run(*original)));
   ASSERT_TRUE(succeeded(manager.run(*restored)));
-  dd::Package package(2);
+  auto packageOwner = llvm::cantFail(dd::Package::create(2));
+  auto& package = *packageOwner;
   auto before =
       qco::buildFunctionality(mlir::mqt::getEntryPoint(*original), package);
   auto after =
       qco::buildFunctionality(mlir::mqt::getEntryPoint(*restored), package);
   ASSERT_TRUE(succeeded(before));
   ASSERT_TRUE(succeeded(after));
-  const auto expected = dd::getMatrix(*before, 2);
-  const auto actual = dd::getMatrix(*after, 2);
+  const auto expected = llvm::cantFail(dd::getMatrix(*before, 2));
+  const auto actual = llvm::cantFail(dd::getMatrix(*after, 2));
   for (size_t row = 0; row < 4; ++row) {
     for (size_t column = 0; column < 4; ++column) {
       EXPECT_NEAR(std::abs(actual[row][column] - expected[row][column]), 0.,
@@ -1473,15 +1750,16 @@ U(0.4, -0.2, 0.7) q;
   manager.addPass(createQCToQCO());
   ASSERT_TRUE(succeeded(manager.run(*moduleOp)));
   ASSERT_TRUE(succeeded(manager.run(*roundTrip)));
-  dd::Package package(1);
+  auto packageOwner = llvm::cantFail(dd::Package::create(1));
+  auto& package = *packageOwner;
   auto before =
       qco::buildFunctionality(mlir::mqt::getEntryPoint(*moduleOp), package);
   auto after =
       qco::buildFunctionality(mlir::mqt::getEntryPoint(*roundTrip), package);
   ASSERT_TRUE(succeeded(before));
   ASSERT_TRUE(succeeded(after));
-  const auto expected = dd::getMatrix(*before, 1);
-  const auto actual = dd::getMatrix(*after, 1);
+  const auto expected = llvm::cantFail(dd::getMatrix(*before, 1));
+  const auto actual = llvm::cantFail(dd::getMatrix(*after, 1));
   for (size_t row = 0; row < 2; ++row) {
     for (size_t column = 0; column < 2; ++column) {
       EXPECT_NEAR(std::abs(actual[row][column] - expected[row][column]), 0.,
@@ -1576,11 +1854,12 @@ wrapper(0.25) q;
     ASSERT_TRUE(succeeded(verify(moduleOp)));
     ASSERT_TRUE(succeeded(qco::verifyLinearity(moduleOp)));
     checkGateStructure(moduleOp);
-    dd::Package package(1);
+    auto packageOwner = llvm::cantFail(dd::Package::create(1));
+    auto& package = *packageOwner;
     auto functionality =
         qco::buildFunctionality(mlir::mqt::getEntryPoint(moduleOp), package);
     ASSERT_TRUE(succeeded(functionality));
-    const auto matrix = dd::getMatrix(*functionality, 1);
+    const auto matrix = llvm::cantFail(dd::getMatrix(*functionality, 1));
     // The six iterations sum to RX(6 * 0.25 + 3 * (1/2 + 1/3)) = RX(4).
     for (size_t row = 0; row < 2; ++row) {
       for (size_t column = 0; column < 2; ++column) {
@@ -1844,7 +2123,7 @@ TEST(OpenQASM3EmissionTest, InlinesNonGateBodies) {
     ASSERT_TRUE(succeeded(emitted));
     auto restored = qc::translateOpenQASMToQC(*emitted, &context);
     ASSERT_TRUE(restored) << *emitted;
-    expectOneSample(*restored, expected[index]);
+    expectOneSample(*restored, expected[index], true);
     for (auto function : original->getOps<func::FuncOp>()) {
       if (function.getName() != "main") {
         function.setNoInline(true);
@@ -1894,14 +2173,6 @@ TEST(OpenQASM3EmissionTest, RejectsInvalidGateFunctions) {
         func.func @entry() attributes {mqt.entry_point} {
           %qubit = qc.alloc : !qc.qubit
           func.call @pair(%qubit, %qubit) : (!qc.qubit, !qc.qubit) -> ()
-          qc.dealloc %qubit : !qc.qubit
-          return
-        }
-      })mlir"},
-      llvm::StringLiteral{R"mlir(module {
-        func.func @entry() attributes {mqt.entry_point} {
-          %qubit = qc.alloc : !qc.qubit
-          qc.swap %qubit, %qubit : !qc.qubit, !qc.qubit
           qc.dealloc %qubit : !qc.qubit
           return
         }
@@ -2124,7 +2395,7 @@ TEST(OpenQASM3EmissionTest, RoundTripsNestedDynamicBoundsAndCarriedScalars) {
   ASSERT_TRUE(succeeded(verify(*restored)));
   EXPECT_TRUE(succeeded(
       qc::translateQCToOpenQASM3(OwningOpRef<ModuleOp>(restored->clone()))));
-  expectOneSample(*restored);
+  expectOneSample(*restored, "1", true);
 }
 
 TEST(OpenQASM3EmissionTest, PreservesDynamicRangeBoundaries) {
@@ -2187,7 +2458,7 @@ TEST(OpenQASM3EmissionTest, PreservesDynamicRangeBoundaries) {
     ASSERT_TRUE(succeeded(emitted));
     auto restored = qc::translateOpenQASMToQC(*emitted, &context);
     ASSERT_TRUE(restored) << *emitted;
-    expectOneSample(*restored);
+    expectOneSample(*restored, "1", true);
   }
 }
 
@@ -2385,6 +2656,8 @@ TEST(OpenQASM3EmissionTest, PreservesControlledGatesAndAngleTables) {
       %angles = arith.constant dense<[1.5707963267948966, 1.5707963267948966, 0.0, 0.0]> : tensor<4xf64>
       %control = memref.load %refs[%zero] : memref<2x!qc.qubit>
       %target = memref.load %refs[%one] : memref<2x!qc.qubit>
+      %alias = memref.load %refs[%one] : memref<2x!qc.qubit>
+      qc.barrier %target, %control, %alias : !qc.qubit, !qc.qubit, !qc.qubit
       scf.for %i = %zero to %four step %one {
         %angle = tensor.extract %angles[%i] : tensor<4xf64>
         qc.ctrl(%control) targets (%q = %target) {
@@ -2405,6 +2678,9 @@ TEST(OpenQASM3EmissionTest, PreservesControlledGatesAndAngleTables) {
   auto repeated = qc::translateQCToOpenQASM3(std::move(original));
   ASSERT_TRUE(succeeded(repeated));
   EXPECT_EQ(*emitted, *repeated);
+  EXPECT_TRUE(emitted->starts_with("OPENQASM 3.1;\n"));
+  EXPECT_NE(emitted->find("barrier _mqt_q0[1], _mqt_q0[0];"),
+            std::string::npos);
   EXPECT_NE(emitted->find("for int "), std::string::npos);
   EXPECT_EQ(emitted->find("array["), std::string::npos);
   auto restored = qc::translateOpenQASMToQC(*emitted, &context);
@@ -2412,11 +2688,12 @@ TEST(OpenQASM3EmissionTest, PreservesControlledGatesAndAngleTables) {
   PassManager manager(&context);
   manager.addPass(createQCToQCO());
   ASSERT_TRUE(succeeded(manager.run(*restored)));
-  dd::Package package(2);
+  auto packageOwner = llvm::cantFail(dd::Package::create(2));
+  auto& package = *packageOwner;
   auto functionality = qco::buildFunctionality(
       restored->lookupSymbol<func::FuncOp>("main"), package);
   ASSERT_TRUE(succeeded(functionality));
-  const auto matrix = dd::getMatrix(*functionality, 2);
+  const auto matrix = llvm::cantFail(dd::getMatrix(*functionality, 2));
   for (size_t row = 0; row < 4; ++row) {
     for (size_t column = 0; column < 4; ++column) {
       const auto expected = row != column ? 0.0 : row == 3 ? -1.0 : 1.0;
@@ -2567,7 +2844,8 @@ result = measure flag;
       qc::translateQCToOpenQASM3(OwningOpRef<ModuleOp>(moduleOp->clone()));
   ASSERT_TRUE(succeeded(emitted));
   EXPECT_NE(emitted->find("qubit flag;"), std::string::npos);
-  EXPECT_NE(emitted->find("output bit[1] result;"), std::string::npos);
+  EXPECT_NE(emitted->find("bit[1] result;"), std::string::npos);
+  EXPECT_EQ(emitted->find("output "), std::string::npos);
   EXPECT_LT(emitted->find("for "), emitted->find("bit[1] _mqt_c"));
   auto repeated = qc::translateQCToOpenQASM3(std::move(moduleOp));
   ASSERT_TRUE(succeeded(repeated));
@@ -3245,7 +3523,7 @@ TEST(OpenQASM3EmissionTest, UsesFrontendIdentifierRulesForOutputNames) {
         StringRef(name) == "valid_name" || StringRef(name) == "sin"
             ? name
             : "_mqt_out0";
-    EXPECT_NE(emitted->find(std::string("output bit[1] ") + expected + ";"),
+    EXPECT_NE(emitted->find(std::string("bit[1] ") + expected + ";"),
               std::string::npos);
     EXPECT_TRUE(openqasm::frontend::analyzeOpenQASM(
         *emitted, openqasm::frontend::GatePolicy::Strict))
@@ -3347,7 +3625,8 @@ TEST(OpenQASM3EmissionTest,
           *emitted, &context,
           {.gatePolicy = openqasm::frontend::GatePolicy::Strict});
       ASSERT_TRUE(restored);
-      dd::Package package(width);
+      auto packageOwner = llvm::cantFail(dd::Package::create(width));
+      auto& package = *packageOwner;
       PassManager manager(&context);
       manager.addPass(createInlinerPass());
       manager.addPass(createCanonicalizerPass());
@@ -3357,11 +3636,11 @@ TEST(OpenQASM3EmissionTest,
       auto lhs = qco::buildFunctionality(
           original->lookupSymbol<func::FuncOp>("main"), package);
       ASSERT_TRUE(succeeded(lhs));
-      const auto expected = dd::getMatrix(*lhs, width);
+      const auto expected = llvm::cantFail(dd::getMatrix(*lhs, width));
       auto rhs = qco::buildFunctionality(
           restored->lookupSymbol<func::FuncOp>("main"), package);
       ASSERT_TRUE(succeeded(rhs));
-      const auto actual = dd::getMatrix(*rhs, width);
+      const auto actual = llvm::cantFail(dd::getMatrix(*rhs, width));
       bool nonIdentity = false;
       for (size_t row = 0; row < expected.size(); ++row) {
         for (size_t column = 0; column < expected.size(); ++column) {
@@ -3374,6 +3653,32 @@ TEST(OpenQASM3EmissionTest,
       EXPECT_TRUE(nonIdentity);
     }
   }
+}
+
+TEST(OpenQASM3EmissionTest, ReusesMeasurementBeforeLaterOverwrite) {
+  constexpr llvm::StringLiteral source = R"mlir(module {
+    func.func @main() -> !cbit.reg<1> attributes {mqt.entry_point} {
+      %zero = arith.constant 0 : index
+      %false = arith.constant false
+      %q = qc.alloc : !qc.qubit
+      %bits = cbit.alloc(#cbit.init<zero>) : !cbit.reg<1>
+      %measured = qc.measure %q : !qc.qubit -> i1
+      cbit.store %measured, %bits[%zero] : !cbit.reg<1>
+      scf.if %measured { qc.x %q : !qc.qubit }
+      cbit.store %false, %bits[%zero] : !cbit.reg<1>
+      qc.dealloc %q : !qc.qubit
+      return %bits : !cbit.reg<1>
+    }
+  })mlir";
+  MLIRContext context(emissionDialects());
+  auto moduleOp = parseSourceString<ModuleOp>(source, &context);
+  ASSERT_TRUE(moduleOp);
+  EXPECT_FALSE(
+      qc::findMeasurementStores(moduleOp->lookupSymbol<func::FuncOp>("main"))
+          .empty());
+  auto emitted = qc::translateQCToOpenQASM3(std::move(moduleOp));
+  ASSERT_TRUE(succeeded(emitted));
+  EXPECT_EQ(emitted->find("output "), std::string::npos) << *emitted;
 }
 
 } // namespace

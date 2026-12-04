@@ -255,11 +255,18 @@ struct SyntaxReset {
   Operand operand;
 };
 
+struct SyntaxDelay {
+  Operand operand;
+  std::variant<uint64_t, double> duration;
+  StringRef unit;
+};
+
 struct SyntaxBarrier {
   std::vector<Operand> operands;
 };
 
 struct SyntaxGateDefinition {
+  bool opaque = false;
   StringRef identifier;
   std::vector<StringRef> parameters;
   std::vector<StringRef> qubits;
@@ -315,9 +322,9 @@ using SyntaxStatementData =
     std::variant<SyntaxStandardLibraryInclude, SyntaxScalarDeclaration,
                  SyntaxArrayDeclaration, SyntaxAssignment,
                  SyntaxQubitDeclaration, SyntaxBitDeclaration,
-                 SyntaxMeasurement, SyntaxReset, SyntaxBarrier, SyntaxGateCall,
-                 SyntaxGateDefinition, SyntaxIf, SyntaxFor, SyntaxWhile,
-                 SyntaxSwitch, SyntaxBreak, SyntaxContinue>;
+                 SyntaxMeasurement, SyntaxReset, SyntaxDelay, SyntaxBarrier,
+                 SyntaxGateCall, SyntaxGateDefinition, SyntaxIf, SyntaxFor,
+                 SyntaxWhile, SyntaxSwitch, SyntaxBreak, SyntaxContinue>;
 
 struct SyntaxStatement {
   SMLoc location;
@@ -382,13 +389,15 @@ public:
   [[nodiscard]] LogicalResult
   measure(SMLoc location, const BitReference* target, const Operand& source);
   [[nodiscard]] LogicalResult reset(SMLoc location, const Operand& operand);
+  [[nodiscard]] LogicalResult delay(SMLoc location, SyntaxDelay delay);
   [[nodiscard]] LogicalResult barrier(SMLoc location,
                                       ArrayRef<Operand> operands);
   [[nodiscard]] LogicalResult gateCall(const GateCall& call);
   [[nodiscard]] LogicalResult
   gateDefinition(SMLoc location, StringRef identifier,
                  ArrayRef<StringRef> parameters, ArrayRef<StringRef> qubits,
-                 function_ref<LogicalResult()> continuation);
+                 function_ref<LogicalResult()> continuation,
+                 bool opaque = false);
   [[nodiscard]] LogicalResult
   ifStmt(SMLoc location, SyntaxExpressionId condition,
          function_ref<LogicalResult()> thenContinuation,
@@ -409,6 +418,10 @@ public:
              function_ref<LogicalResult()> continuation);
   [[nodiscard]] LogicalResult
   switchDefault(SMLoc location, function_ref<LogicalResult()> continuation);
+
+  [[nodiscard]] bool isOpenQASM2() const {
+    return program.version && program.version->major == 2;
+  }
 
   [[nodiscard]] SyntaxProgram takeProgram() { return std::move(program); }
   [[nodiscard]] const std::vector<SyntaxDiagnostic>& getDiagnostics() const {

@@ -17,19 +17,33 @@ permissions: {}
 jobs:
   change-detection:
     name: 🔍 Change
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-change-detection.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-change-detection.yml@b2b736dc2b5e2cc870d1456f825eaa5642a3a296 # zizmor: ignore[stale-action-refs]
     with:
-      additional-python-files: "mlir/**"
-      additional-cd-files: |
-        .github/workflows/ci.yml
-        **/CMakeLists.txt
-        !test/**/CMakeLists.txt
-        !mlir/unittests/**/CMakeLists.txt
-        cmake/**
-        pyproject.toml
-        scripts/check_wheel_runtime.py
+      additional-test-files: >-
+        ["test/circuits/**", "mlir/unittests/Compiler/compile/**", "json/sc/**", "vendor/**/include/**"]
+      additional-python-files: >-
+        ["bindings/**", "mlir/CMakeLists.txt", "mlir/{bench,include,lib,tools}/**", "vendor/**/{LICENSE,PROVENANCE.json}"]
+      additional-docs-files: >-
+        ["{CHANGELOG,UPGRADING}.md", ".github/SUPPORT.md", "doxygen/**", "json/sc/**",
+         "mlir/CMakeLists.txt", "mlir/{bench,include,lib,tools}/**", "vendor/**/include/**",
+         "vendor/catalyst/*/LICENSE", "scripts/{check_docs_links,check_wheel_runtime}.py"]
+      additional-cd-files: >-
+        [".github/workflows/ci.yml", "**/CMakeLists.txt", "!{test,mlir/unittests}/**/CMakeLists.txt",
+         "cmake/**", "pyproject.toml", "scripts/check_wheel_runtime.py", "docs/cpp_api.md"]
     permissions:
+      pull-requests: read # List changed paths
+
+  docs:
+    name: 📚 Docs
+    needs: change-detection
+    if: fromJSON(needs.change-detection.outputs.run-docs)
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-docs.yml@186f7987e940652c4284c63314569a6b3e4587d3 # zizmor: ignore[stale-action-refs]
+    with:
+      apt-packages: doxygen
+    permissions:
+      actions: read # Shared publisher downloads docs artifacts
       contents: read
+      pull-requests: read # Shared publisher verifies preview commits
 
   cpp-tests-ubuntu:
     name: 🇨 Test 🐧
@@ -47,12 +61,10 @@ jobs:
             compiler: gcc
             preset: release
             run-on-draft: false
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-tests-ubuntu.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-tests-ubuntu.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     with:
       runs-on: ${{ matrix.runs-on }}
       compiler: ${{ matrix.compiler }}
-      setup-mlir: true
-      llvm-version: 23.1.2
       preset-name: ${{ matrix.preset }}
       run-on-draft: ${{ matrix.run-on-draft }}
     permissions:
@@ -74,12 +86,10 @@ jobs:
             compiler: clang
             preset: release
             run-on-draft: false
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-tests-macos.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-tests-macos.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     with:
       runs-on: ${{ matrix.runs-on }}
       compiler: ${{ matrix.compiler }}
-      setup-mlir: true
-      llvm-version: 23.1.2
       preset-name: ${{ matrix.preset }}
       run-on-draft: ${{ matrix.run-on-draft }}
     permissions:
@@ -101,12 +111,10 @@ jobs:
             compiler: msvc
             preset: release
             run-on-draft: false
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-tests-windows.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-tests-windows.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     with:
       runs-on: ${{ matrix.runs-on }}
       compiler: ${{ matrix.compiler }}
-      setup-mlir: true
-      llvm-version: 23.1.2
       preset-name: ${{ matrix.preset }}
       run-on-draft: ${{ matrix.run-on-draft }}
     permissions:
@@ -116,19 +124,16 @@ jobs:
     name: 🇨 Coverage
     needs: change-detection
     if: fromJSON(needs.change-detection.outputs.run-cpp-tests)
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-coverage.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
-    with:
-      setup-mlir: true
-      llvm-version: 23.1.2
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-coverage.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     permissions:
       contents: read
-      id-token: write
+      id-token: write # Authenticate coverage uploads with Codecov
 
   cpp-linter:
     name: 🇨 Lint
     needs: change-detection
     if: fromJSON(needs.change-detection.outputs.run-cpp-linter)
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-linter.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-cpp-linter.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     with:
       clang-version: 23
       build-project: true
@@ -141,8 +146,6 @@ jobs:
       # Vendored third-party headers are checked upstream and are not maintained
       # according to MQT Core's clang-tidy configuration.
       cpp-linter-ignore-extra: "vendor/**"
-      setup-mlir: true
-      llvm-version: 23.1.2
     permissions:
       contents: read
       pull-requests: write # Needed to post review comments
@@ -155,12 +158,10 @@ jobs:
       fail-fast: false
       matrix:
         runs-on: [ubuntu-26.04, ubuntu-26.04-arm, macos-26, windows-2025]
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-tests.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-tests.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     with:
       runs-on: ${{ matrix.runs-on }}
-      sessions: ${{ matrix.runs-on == 'ubuntu-26.04' && '["minimums", "tests", "qiskit-compat"]' || '["minimums", "tests"]' }}
-      setup-mlir: true
-      llvm-version: 23.1.2
+      sessions: ${{ matrix.runs-on == 'ubuntu-26.04' && '["minimums", "tests", "qiskit-compat", "catalyst"]' || '["minimums", "tests"]' }}
     permissions:
       contents: read
 
@@ -168,22 +169,20 @@ jobs:
     name: 🐍 Coverage
     needs: [change-detection, python-tests]
     if: fromJSON(needs.change-detection.outputs.run-python-tests)
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-coverage.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-coverage.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     permissions:
       contents: read
-      id-token: write
+      id-token: write # Authenticate coverage uploads with Codecov
 
   python-linter:
     name: 🐍 Lint
     needs: change-detection
     if: fromJSON(needs.change-detection.outputs.run-python-linter)
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-linter.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-linter.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     with:
       check-stubs: true
       enable-ty: true
       enable-mypy: false
-      setup-mlir: true
-      llvm-version: 23.1.2
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -194,7 +193,7 @@ jobs:
     name: 🚀 CD
     needs: change-detection
     if: fromJSON(needs.change-detection.outputs.run-cd)
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-packaging-sdist.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-packaging-sdist.yml@4e380c0bb1774aa8b9dd53194f4a7f6575cc3d42 # v2.5.10
     permissions:
       contents: read
 
@@ -213,11 +212,10 @@ jobs:
             windows-2025,
             windows-11-arm,
           ]
-    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-packaging-wheel-cibuildwheel.yml@a4b4977405c7685f95e127cdb6db396bbadce787 # v2.5.5
+    uses: munich-quantum-toolkit/workflows/.github/workflows/reusable-python-packaging-wheel-cibuildwheel.yml@5111762228d11d2d44dead3362a7bd3fcc174efe # zizmor: ignore[stale-action-refs]
     with:
       runs-on: ${{ matrix.runs-on }}
-      setup-mlir: true
-      llvm-version: 23.1.2
+      use-sccache-gha: true
     permissions:
       contents: read
 
@@ -227,6 +225,7 @@ jobs:
     if: always()
     needs:
       - change-detection
+      - docs
       - cpp-tests-ubuntu
       - cpp-tests-macos
       - cpp-tests-windows
@@ -243,6 +242,7 @@ jobs:
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
           allowed-skips: >-
+            ${{ !fromJSON(needs.change-detection.outputs.run-docs) && 'docs,' || '' }}
             ${{
               !fromJSON(needs.change-detection.outputs.run-cpp-tests)
               && 'cpp-tests-ubuntu,cpp-tests-macos,cpp-tests-windows,' || ''

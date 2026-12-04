@@ -12,6 +12,8 @@ if(NOT TARGET ${TARGET_NAME})
 
   add_mqt_core_library(${TARGET_NAME} ALIAS_NAME QDMIScDeviceConfig FORCE_STATIC HIDDEN_VISIBILITY)
 
+  llvm_update_compile_flags(${TARGET_NAME})
+
   target_sources(${TARGET_NAME} PRIVATE Configuration.cpp)
 
   target_sources(
@@ -42,6 +44,8 @@ if(NOT TARGET ${TARGET_NAME})
 
   add_mqt_core_library(${TARGET_NAME} FORCE_SHARED HIDDEN_VISIBILITY ALIAS_NAME QDMIScDevice)
 
+  llvm_update_compile_flags(${TARGET_NAME})
+
   generate_prefixed_qdmi_headers(${QDMI_PREFIX})
   file(GLOB_RECURSE QDMI_HDRS ${CMAKE_CURRENT_BINARY_DIR}/include/mqt_sc_qdmi/**.h)
 
@@ -50,9 +54,13 @@ if(NOT TARGET ${TARGET_NAME})
   target_sources(
     ${TARGET_NAME}
     PUBLIC
-    FILE_SET HEADERS BASE_DIRS ${CMAKE_CURRENT_BINARY_DIR}/include FILES ${QDMI_HDRS})
+    FILE_SET HEADERS
+      BASE_DIRS ${CMAKE_CURRENT_BINARY_DIR}/include
+      FILES ${QDMI_HDRS})
 
   target_link_libraries(${TARGET_NAME} PRIVATE MQT::CoreQDMICommon MQT::CoreQDMIScDeviceConfig)
+
+  configure_qdmi_exports(TARGET ${TARGET_NAME} INTERFACE device PREFIX ${QDMI_PREFIX})
 
   mqt_configure_qdmi_device(
     ${TARGET_NAME}

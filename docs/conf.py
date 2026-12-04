@@ -148,11 +148,17 @@ copybutton_line_continuation_character = "\\"
 modindex_common_prefix = ["mqt.core."]
 
 autoapi_dirs = ["../python/mqt"]
+# Native API declarations live in stubs; Python files only expose their modules.
+autoapi_file_patterns = ["*.pyi", "*.py"]
 autoapi_python_use_implicit_namespaces = True
 autoapi_root = "api"
 autoapi_add_toctree_entry = False
 autoapi_ignore = [
     "*/**/_version.py",
+    "*/mqt/core/bench.py",
+    "*/mqt/core/dd.py",
+    "*/mqt/core/mlir.py",
+    "*/mqt/core/qdmi.py",
 ]
 autoapi_options = [
     "members",
@@ -170,14 +176,14 @@ napoleon_numpy_docstring = False
 # AutoAPI renders these annotations as Python cross-references although they
 # are typing expressions, private types, or dependency types absent from their inventories.
 nitpick_ignore_regex = [
-    ("py:(class|obj)", r"_Result"),
+    ("py:(class|obj)", r"_(?:Owner|Result)"),
     # Compiler signature aliases are private stub types, not runtime classes.
     ("py:class", r"_(CompilerInput|CompilerInputT|CompilerTarget|CompilerOutput|CompileOptions|ProgramT|SourceT)"),
-    ("py:class", r"mqt\.core\.plugins\.pennylane\.converter\._ConvertedProgram"),
+    ("py:(class|obj)", r"_TargetResult(?:T_co)?"),
     ("py:class", r"qiskit\.result\.models\.ExperimentResult"),
     (
         "py:class",
-        r"Annotated\[numpy\.typing\.NDArray\[numpy\.complex128\], \{'shape': \(.*\)(?:, 'writable': False)?\}\]",
+        r"Annotated\[numpy\.typing\.NDArray\[numpy\.(?:complex128|float64)\], \{.*\}\]",
     ),
     ("py:class", r"Ellipsis"),
     ("py:class", r"ParametersType"),
@@ -185,8 +191,9 @@ nitpick_ignore_regex = [
     ("py:class", r"pennylane\.transforms\.core\.CompilePipeline"),
     ("py:class", r"pennylane\.typing\.(Result|ResultBatch)"),
     ("py:class", r"qiskit\.primitives\.containers\.(Estimator|Sampler)PubLike"),
-    # PennyLane inherits this unqualified reference without exporting its target.
+    # PennyLane inherits these unqualified references without exporting their targets.
     ("py:class", r"DeviceCapabilities"),
+    ("py:attr", r"capabilities"),
 ]
 
 # ACM and SIAM reject automated requests after resolving their valid DOI links.

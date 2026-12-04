@@ -17,6 +17,7 @@
 #include "mqt/Dialect/QCO/QCOUtils.h"
 #include "mqt/Dialect/QCO/Transforms/Decomposition/Euler.h"
 #include "mqt/Dialect/QCO/Transforms/Passes.h"
+#include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 
 #include "ExactUnitaryTest.h"
 
@@ -356,14 +357,8 @@ TEST_P(MergeFixedSingleQubitGateTest, PreservesMatrix) {
     }
     ASSERT_TRUE(runMergePass(*module).succeeded());
     EXPECT_EQ(countOps<IdOp>(), 0);
-    if (GetParam() == FixedGateType::Id) {
-      // Folding the identity leaves a single RX, which does not need merging.
-      EXPECT_EQ(countOps<UOp>(), 0);
-      EXPECT_EQ(countOps<RXOp>(), 1);
-    } else {
-      EXPECT_EQ(countOps<UOp>(), 1);
-      EXPECT_EQ(countOps<RXOp>(), 0);
-    }
+    EXPECT_EQ(countOps<UOp>(), 1);
+    EXPECT_EQ(countOps<RXOp>(), 0);
     if (symbolic) {
       bindLeadingArgs(funcOp, {0.37});
       PassManager canonicalizer(&context);

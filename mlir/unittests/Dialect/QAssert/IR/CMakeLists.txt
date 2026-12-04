@@ -22,6 +22,7 @@ target_link_libraries(
     MLIRParser
     MLIRSupport
     MLIRSupportMQT
+    MLIRMQTTransforms
     MLIRQCOTransforms
     MLIRTransforms
     MLIRPass)

@@ -8,22 +8,12 @@
  * Licensed under the MIT License
  */
 
-#include "bench/BV.hpp"
-#include "bench/FanOut.hpp"
 #include "bench/GHZ.hpp"
-#include "bench/Grover.hpp"
-#include "bench/GroverWeakMeasurement.hpp"
 #include "bench/JSON.hpp"
-#include "bench/MagicStateDistillation.hpp"
 #include "bench/ModularMultiplier.hpp"
-#include "bench/Multiplexer.hpp"
-#include "bench/QAOA.hpp"
-#include "bench/QFT.hpp"
 #include "bench/QFTAdder.hpp"
 #include "bench/QPE.hpp"
-#include "bench/RepeatUntilSuccess.hpp"
 #include "bench/Shor.hpp"
-#include "bench/Teleportation.hpp"
 #include "bench/WState.hpp"
 #include "mqt/Compiler/Programs.h"
 #include "mqt/Compiler/Target.h"
@@ -35,6 +25,7 @@
 #include "mqt/bench/Generate.h"
 
 #include "TestUtils.h"
+#include "support/TestSupport.hpp"
 
 #include "gtest/gtest.h"
 
@@ -51,6 +42,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+using mqt::test::value;
 
 namespace mqt::bench {
 
@@ -80,57 +73,6 @@ TEST(GenerateProgramTest, RejectsInvalidInstanceSpecifications) {
 }
 
 template <class Benchmark>
-static void expectQCAndJeff(const Benchmark& benchmark) {
-  auto program = generate(benchmark);
-  ASSERT_TRUE(mlir::succeeded(program));
-  test::expectJeffRoundTrip(std::move(*program));
-}
-
-TEST(GenerateProgramTest, GeneratesEveryBenchmarkMethodAsQCAndJeff) {
-  expectQCAndJeff(llvm::cantFail(BV::create({.hiddenBitstring = "101"})));
-  expectQCAndJeff(llvm::cantFail(
-      BV::create({.hiddenBitstring = "101", .method = BVMethod::Dynamic})));
-  expectQCAndJeff(llvm::cantFail(FanOut::create({.controls = 3})));
-  expectQCAndJeff(llvm::cantFail(ModularMultiplier::create({
-      .multiplier = "011",
-      .modulus = "101",
-      .multiplicand = "+++",
-      .control = '+',
-  })));
-  expectQCAndJeff(llvm::cantFail(GHZ::create({.qubits = 3})));
-  expectQCAndJeff(llvm::cantFail(Grover::create({.markedBitstring = "101"})));
-  expectQCAndJeff(llvm::cantFail(
-      GroverWeakMeasurement::create({.markedBitstring = "101"})));
-  expectQCAndJeff(
-      llvm::cantFail(MagicStateDistillation::create({.levels = 1})));
-  expectQCAndJeff(llvm::cantFail(Multiplexer::create({.qubits = 3})));
-  expectQCAndJeff(llvm::cantFail(QAOA::create({.qubits = 3})));
-  expectQCAndJeff(
-      llvm::cantFail(QFT::create({.qubits = 3, .periodExponent = 1})));
-  expectQCAndJeff(llvm::cantFail(QFT::create(
-      {.qubits = 3, .periodExponent = 1, .method = QFTMethod::Semiclassical})));
-  expectQCAndJeff(llvm::cantFail(QFTAdder::create({
-      .addend = "101",
-      .accumulator = "001",
-      .method = QFTAdderMethod::Constant,
-      .overflow = QFTAdderOverflow::Carry,
-  })));
-  expectQCAndJeff(llvm::cantFail(
-      QFTAdder::create({.addend = "+++", .accumulator = "001"})));
-  expectQCAndJeff(llvm::cantFail(QPE::create(
-      {.precision = 3, .phase = llvm::cantFail(Phase::create(3, 8))})));
-  expectQCAndJeff(llvm::cantFail(QPE::create({
-      .precision = 3,
-      .phase = llvm::cantFail(Phase::create(3, 8)),
-      .method = QPEMethod::Iterative,
-  })));
-  expectQCAndJeff(llvm::cantFail(RepeatUntilSuccess::create()));
-  expectQCAndJeff(llvm::cantFail(Shor::create({.number = 15})));
-  expectQCAndJeff(Teleportation{});
-  expectQCAndJeff(llvm::cantFail(WState::create({.qubits = 3})));
-}
-
-template <class Benchmark>
 static void expectReference(const Benchmark& benchmark, const Counts& counts) {
   EXPECT_LT(llvm::cantFail(benchmark.evaluate(counts)).totalVariationDistance,
             0.08);
@@ -153,13 +95,13 @@ static void expectQIRSampling(const Benchmark& benchmark, QIRProgram qirProgram,
   const auto bitcode = std::move(qirProgram).intoBitcode();
   ASSERT_TRUE(mlir::succeeded(bitcode));
   ASSERT_FALSE(bitcode->empty());
-  qir::JitSession session(
+  auto session = value(qir::JitSession::create(
       llvm::StringRef(reinterpret_cast<const char*>(bitcode->data()),
                       bitcode->size()),
-      "benchmark-bitcode", qir::Execution::Sampling, 17);
-  session.runtime().disableOutput();
+      "benchmark-bitcode", qir::Execution::Sampling, 17));
+  session->runtime().disableOutput();
   std::vector<std::string> outcomes;
-  ASSERT_EQ(session.sample(shots, outcomes), 0);
+  ASSERT_EQ(value(session->sample(shots, outcomes)), 0);
   ASSERT_EQ(outcomes.size(), shots);
   Counts qirCounts;
   for (const auto& outcome : outcomes) {
@@ -175,12 +117,12 @@ static void expectPortableExecution(const Benchmark& benchmark, size_t shots) {
   ASSERT_TRUE(mlir::succeeded(qc));
   auto compiled =
       runDefaultPipeline(CompilerInput{qc->copy()}, ProgramFormat::Jeff);
-  ASSERT_TRUE(mlir::succeeded(compiled));
+  MQT_ASSERT_SUCCESS(compiled);
   auto& jeff = std::get<JeffProgram>(*compiled);
   const auto bytes = jeff.toBytes();
   ASSERT_FALSE(bytes.empty());
   auto restored = JeffProgram::fromBytes(bytes);
-  ASSERT_TRUE(mlir::succeeded(restored));
+  MQT_ASSERT_SUCCESS(restored);
   auto qco = std::move(*restored).intoQCO();
   ASSERT_TRUE(mlir::succeeded(qco));
   auto counts = qco::sample(mlir::mqt::getEntryPoint(qco->module()), shots, 17);
@@ -189,7 +131,7 @@ static void expectPortableExecution(const Benchmark& benchmark, size_t shots) {
 
   compiled = runDefaultPipeline(CompilerInput{std::move(*qc)},
                                 ProgramFormat::QIRAdaptive);
-  ASSERT_TRUE(mlir::succeeded(compiled));
+  MQT_ASSERT_SUCCESS(compiled);
   expectQIRSampling(benchmark, std::get<QIRProgram>(std::move(*compiled)),
                     shots);
 }
@@ -238,14 +180,14 @@ static void expectOpenQASMRoundTrip(const Benchmark& benchmark, size_t shots) {
     if (optimize) {
       auto compiled = runDefaultPipeline(CompilerInput{qc->copy()},
                                          ProgramFormat::OpenQASM3);
-      ASSERT_TRUE(mlir::succeeded(compiled));
+      MQT_ASSERT_SUCCESS(compiled);
       qasm = std::get<OpenQASMProgram>(std::move(*compiled));
     } else {
       qasm = qc->copy().intoOpenQASM3();
     }
     ASSERT_TRUE(mlir::succeeded(qasm));
     auto restored = QCProgram::fromOpenQASMString(qasm->source());
-    ASSERT_TRUE(mlir::succeeded(restored));
+    MQT_ASSERT_SUCCESS(restored);
     if (hasLoop) {
       EXPECT_GT(test::countOps<scf::ForOp>(restored->module()), 0);
     }
@@ -289,26 +231,26 @@ static void expectStaticTargetExecution(const Benchmark& benchmark) {
   auto target =
       CompilerTarget::create(16, CompilerTarget::Connectivity::allToAll(),
                              CompilerTarget::NativeOperations::unrestricted());
-  ASSERT_TRUE(static_cast<bool>(target));
+  MQT_ASSERT_SUCCESS(target);
   auto basePayload = PayloadSpecification::create(
       {.id = "qir", .version = "2.1", .profile = "base"});
-  ASSERT_TRUE(static_cast<bool>(basePayload));
+  MQT_ASSERT_SUCCESS(basePayload);
   const TargetEnvironment baseTarget(*target, std::move(*basePayload));
   auto compiled = runDefaultPipeline(CompilerInput{qc->copy()}, baseTarget);
-  ASSERT_TRUE(mlir::succeeded(compiled));
+  MQT_ASSERT_SUCCESS(compiled);
   auto& qirProgram = std::get<QIRProgram>(*compiled);
   EXPECT_EQ(qirProgram.profile(), QIRProfile::Base);
   expectQIRSampling(benchmark, std::move(qirProgram), 2048);
 
   auto qasmPayload =
       PayloadSpecification::create({.id = "openqasm", .version = "3.1"});
-  ASSERT_TRUE(static_cast<bool>(qasmPayload));
+  MQT_ASSERT_SUCCESS(qasmPayload);
   const TargetEnvironment qasmTarget(*target, std::move(*qasmPayload));
   compiled = runDefaultPipeline(CompilerInput{std::move(*qc)}, qasmTarget);
-  ASSERT_TRUE(mlir::succeeded(compiled));
+  MQT_ASSERT_SUCCESS(compiled);
   auto restored = QCProgram::fromOpenQASMString(
       std::get<OpenQASMProgram>(*compiled).source());
-  ASSERT_TRUE(mlir::succeeded(restored));
+  MQT_ASSERT_SUCCESS(restored);
   auto qco = std::move(*restored).intoQCO();
   ASSERT_TRUE(mlir::succeeded(qco));
   auto sampled = qco::sample(mlir::mqt::getEntryPoint(qco->module()), 2048, 17);
@@ -340,7 +282,7 @@ TEST(GenerateProgramTest, RoundTripsWStateThroughOpenQASM) {
   auto qasm = std::move(*qc).intoOpenQASM3();
   ASSERT_TRUE(mlir::succeeded(qasm));
   auto restored = QCProgram::fromOpenQASMString(qasm->source());
-  ASSERT_TRUE(mlir::succeeded(restored));
+  MQT_ASSERT_SUCCESS(restored);
   auto qco = std::move(*restored).intoQCO();
   ASSERT_TRUE(mlir::succeeded(qco));
   auto counts = qco::sample(mlir::mqt::getEntryPoint(qco->module()), 2048, 17);

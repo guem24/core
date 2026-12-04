@@ -152,7 +152,9 @@ TEST_F(ErrorHandling, CustomEnums) {
        }) {
     EXPECT_EQ(
         MQT_DDSIM_QDMI_device_session_set_parameter(session, param, 0, nullptr),
-        QDMI_ERROR_NOTSUPPORTED)
+        param == QDMI_DEVICE_SESSION_PARAMETER_CUSTOM1
+            ? QDMI_SUCCESS
+            : QDMI_ERROR_NOTSUPPORTED)
         << param;
   }
   MQT_DDSIM_QDMI_device_session_free(session);
@@ -166,8 +168,10 @@ TEST_F(ErrorHandling, CustomEnums) {
        }) {
     EXPECT_EQ(MQT_DDSIM_QDMI_device_session_query_device_property(
                   s.session, prop, 0, nullptr, nullptr),
-              prop == QDMI_DEVICE_PROPERTY_CUSTOM1 ? QDMI_SUCCESS
-                                                   : QDMI_ERROR_NOTSUPPORTED)
+              prop == QDMI_DEVICE_PROPERTY_CUSTOM2 ||
+                      prop == QDMI_DEVICE_PROPERTY_CUSTOM3
+                  ? QDMI_SUCCESS
+                  : QDMI_ERROR_NOTSUPPORTED)
         << prop;
   }
 
@@ -267,17 +271,59 @@ TEST_F(ErrorHandling, BadState) {
 
 TEST_F(ErrorHandling, MalformedProgramFailsForBothModes) {
   const qdmi_test::SessionGuard s{};
-  for (const size_t shots : {128U, 0U}) {
-    const qdmi_test::JobGuard j{s.session};
-    ASSERT_EQ(qdmi_test::setProgram(j.job, QDMI_PROGRAM_FORMAT_QASM3,
-                                    qdmi_test::QASM3_MALFORMED),
-              QDMI_SUCCESS);
-    ASSERT_EQ(qdmi_test::setShots(j.job, shots), QDMI_SUCCESS);
-    ASSERT_EQ(qdmi_test::submitAndWait(j.job, 0), QDMI_SUCCESS);
-    QDMI_Job_Status status{};
-    ASSERT_EQ(MQT_DDSIM_QDMI_device_job_check(j.job, &status), QDMI_SUCCESS);
-    EXPECT_EQ(status, QDMI_JOB_STATUS_FAILED) << shots;
+  const auto adaptive = qdmi_test::getQIRProgram("BellPairAdaptive.ll");
+  for (const auto& [format, program] : {
+           std::pair<QDMI_Program_Format, std::string_view>{
+               QDMI_PROGRAM_FORMAT_QASM3, qdmi_test::QASM3_MALFORMED},
+           {QDMI_PROGRAM_FORMAT_QIRBASESTRING, adaptive},
+           {QDMI_PROGRAM_FORMAT_QIRADAPTIVEMODULE, adaptive},
+       }) {
+    SCOPED_TRACE(format);
+    for (const size_t shots : {128U, 0U}) {
+      const qdmi_test::JobGuard j{s.session};
+      ASSERT_EQ(qdmi_test::setProgram(j.job, format, program), QDMI_SUCCESS);
+      ASSERT_EQ(qdmi_test::setShots(j.job, shots), QDMI_SUCCESS);
+      ASSERT_EQ(qdmi_test::submitAndWait(j.job, 0), QDMI_SUCCESS);
+      QDMI_Job_Status status{};
+      ASSERT_EQ(MQT_DDSIM_QDMI_device_job_check(j.job, &status), QDMI_SUCCESS);
+      EXPECT_EQ(status, QDMI_JOB_STATUS_FAILED) << shots;
+    }
   }
+}
+
+TEST_F(ErrorHandling, ParallelQIRExitCodeFailsJob) {
+  if (llvm::heavyweight_hardware_concurrency().compute_thread_count() < 2) {
+    GTEST_SKIP() << "Parallel execution requires two worker slots";
+  }
+  constexpr std::string_view program = R"qir(
+define i64 @main() #0 { ret i64 7 }
+attributes #0 = { "entry_point" "qir_profiles"="adaptive_profile" }
+)qir";
+  const qdmi_test::SessionGuard session{};
+  const qdmi_test::JobGuard job{session.session};
+  ASSERT_EQ(qdmi_test::setProgram(
+                job.job, QDMI_PROGRAM_FORMAT_QIRADAPTIVESTRING, program),
+            QDMI_SUCCESS);
+  ASSERT_EQ(qdmi_test::setShots(job.job, 4), QDMI_SUCCESS);
+  const size_t workers = 2;
+  ASSERT_EQ(MQT_DDSIM_QDMI_device_job_set_parameter(
+                job.job, QDMI_DEVICE_JOB_PARAMETER_CUSTOM3, sizeof(workers),
+                &workers),
+            QDMI_SUCCESS);
+  const bool capture = true;
+  ASSERT_EQ(MQT_DDSIM_QDMI_device_job_set_parameter(
+                job.job, QDMI_DEVICE_JOB_PARAMETER_CUSTOM2, sizeof(capture),
+                &capture),
+            QDMI_SUCCESS);
+  ::testing::internal::CaptureStderr();
+  const auto result = qdmi_test::submitAndWait(job.job, 0);
+  const auto diagnostic = ::testing::internal::GetCapturedStderr();
+  ASSERT_EQ(result, QDMI_SUCCESS);
+  QDMI_Job_Status status{};
+  ASSERT_EQ(MQT_DDSIM_QDMI_device_job_check(job.job, &status), QDMI_SUCCESS);
+  EXPECT_EQ(status, QDMI_JOB_STATUS_FAILED);
+  EXPECT_NE(diagnostic.find("QIR program returned exit code 7"),
+            std::string::npos);
 }
 
 TEST_F(ErrorHandling, QASM3PartiallyInitializedOutputFails) {

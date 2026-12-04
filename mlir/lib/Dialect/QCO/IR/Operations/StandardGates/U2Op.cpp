@@ -21,7 +21,6 @@
 
 #include <cmath>
 #include <numbers>
-#include <optional>
 #include <variant>
 
 using namespace mlir;
@@ -97,20 +96,11 @@ void U2Op::build(OpBuilder& odsBuilder, OperationState& odsState, Value qubitIn,
   build(odsBuilder, odsState, qubitIn, phiOperand, lambdaOperand);
 }
 
-void U2Op::getCanonicalizationPatterns(RewritePatternSet& results,
-                                       MLIRContext* context) {
+void U2Op::getOptimizationPatterns(RewritePatternSet& results,
+                                   MLIRContext* context) {
   results.add<ReplaceU2WithH, ReplaceU2WithRX, ReplaceU2WithRY>(context);
 }
 
 Matrix2x2 U2Op::unitaryMatrix(double phi, double lambda) {
   return UOp::unitaryMatrix(std::numbers::pi / 2.0, phi, lambda);
-}
-
-std::optional<Matrix2x2> U2Op::getUnitaryMatrix() {
-  const auto phi = valueToDouble(getPhi());
-  const auto lambda = valueToDouble(getLambda());
-  if (!phi || !lambda) {
-    return std::nullopt;
-  }
-  return unitaryMatrix(*phi, *lambda);
 }
