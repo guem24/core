@@ -30,6 +30,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
+#include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
 
@@ -114,6 +115,48 @@ TEST_F(RemoveDeadGatesTest, QCOCleanupPreservesDeadGates) {
 
   ASSERT_TRUE(runRemoveDeadGates(*program).succeeded());
   EXPECT_EQ(countH(), 0U);
+}
+
+// A qco.if whose only nested wire operation is a dead measurement or reset is
+// removed together with the gate before it. Dead-gate removal checks nested
+// wire operations before it removes a region operation; these cases pin down
+// that QCO's own wire operations still allow it.
+TEST_F(RemoveDeadGatesTest, RemovesIfWithOnlyDeadWireOperation) {
+  for (const auto* nested : {
+           "%x1, %r = qco.measure %x0 : !qco.qubit",
+           "%x1 = qco.reset %x0 : !qco.qubit",
+       }) {
+    SCOPED_TRACE(nested);
+    auto program = parseSourceString<ModuleOp>(std::string(R"mlir(
+          module {
+            func.func @main() -> i1 {
+              %m0 = qco.alloc : !qco.qubit
+              %p0 = qco.alloc : !qco.qubit
+              %m1, %c = qco.measure %m0 : !qco.qubit
+              %p1 = qco.h %p0 : !qco.qubit
+              %p2 = qco.if %c args(%x0 = %p1) -> (!qco.qubit) {
+                )mlir") + nested + R"mlir(
+                qco.yield %x1 : !qco.qubit
+              } else args(%x0 = %p1) {
+                qco.yield %x0 : !qco.qubit
+              }
+              qco.sink %m1 : !qco.qubit
+              qco.sink %p2 : !qco.qubit
+              return %c : i1
+            }
+          }
+        )mlir",
+                                               context.get());
+    ASSERT_TRUE(program);
+    ASSERT_TRUE(runRemoveDeadGates(*program).succeeded());
+
+    size_t ifs = 0;
+    size_t hs = 0;
+    program->walk([&](IfOp) { ++ifs; });
+    program->walk([&](HOp) { ++hs; });
+    EXPECT_EQ(ifs, 0U);
+    EXPECT_EQ(hs, 0U);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

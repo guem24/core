@@ -17,9 +17,12 @@
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/Transforms/Passes.h"
+#include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
+#include "mqt/Support/Passes.h"
 
 #include "gtest/gtest.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -33,6 +36,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstddef>
@@ -49,8 +53,8 @@ protected:
 
   void SetUp() override {
     DialectRegistry registry;
-    registry
-        .insert<func::FuncDialect, qassert::QAssertDialect, qco::QCODialect>();
+    registry.insert<arith::ArithDialect, func::FuncDialect,
+                    qassert::QAssertDialect, qco::QCODialect>();
     context = std::make_unique<MLIRContext>(registry);
     context->loadAllAvailableDialects();
   }
@@ -181,6 +185,40 @@ TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsObservedGates) {
   EXPECT_TRUE(ops.front()->getOperand(0).getDefiningOp<qco::HOp>());
 }
 
+TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsAssertionInIf) {
+  // The if contains only the assertion, which remove-dead-gates does not
+  // erase, so the pass must keep the if.
+  auto moduleOp = parse(withAssertion(R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %m0 = qco.alloc : !qco.qubit
+        %p0 = qco.alloc : !qco.qubit
+        %q0 = qco.alloc : !qco.qubit
+        %m1, %c = qco.measure %m0 : !qco.qubit
+        %p1 = qco.h %p0 : !qco.qubit
+        %p2, %q1 = qco.if %c args(%a1 = %p1, %b0 = %q0)
+            -> (!qco.qubit, !qco.qubit) {
+          ASSERTION
+          qco.yield %a2, %b1 : !qco.qubit, !qco.qubit
+        } else args(%a1 = %p1, %b0 = %q0) {
+          qco.yield %a1, %b0 : !qco.qubit, !qco.qubit
+        }
+        qco.sink %m1 : !qco.qubit
+        qco.sink %p2 : !qco.qubit
+        qco.sink %q1 : !qco.qubit
+        return %c : i1
+      }
+    }
+  )mlir"));
+  ASSERT_TRUE(moduleOp);
+
+  ASSERT_TRUE(runPass(*moduleOp, qco::createRemoveDeadGates()).succeeded());
+
+  EXPECT_EQ(count<qco::IfOp>(*moduleOp), 1);
+  EXPECT_EQ(assertions(*moduleOp).size(), 1);
+  EXPECT_EQ(count<qco::HOp>(*moduleOp), 1);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AllAssertions, QAssertSingleAssertionTest,
     ::testing::Values(
@@ -203,6 +241,76 @@ INSTANTIATE_TEST_SUITE_P(
 //===----------------------------------------------------------------------===//
 // Several assertions
 //===----------------------------------------------------------------------===//
+
+TEST_F(QAssertOptimizationTest, RemoveDeadGatesKeepsAssertionInElseOrNestedIf) {
+  // The assertion sits only in the else branch, or in an if inside an if.
+  // remove-dead-gates must look through every region of the outer if.
+  struct Case {
+    const char* name;
+    const char* program;
+  };
+  for (const auto& [name, program] : {
+           Case{
+               .name = "ElseBranch",
+               .program = R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %m0 = qco.alloc : !qco.qubit
+        %p0 = qco.alloc : !qco.qubit
+        %m1, %c = qco.measure %m0 : !qco.qubit
+        %p1 = qco.h %p0 : !qco.qubit
+        %p2 = qco.if %c args(%x0 = %p1) -> (!qco.qubit) {
+          qco.yield %x0 : !qco.qubit
+        } else args(%x0 = %p1) {
+          %x1 = qassert.sup %x0 : !qco.qubit
+          qco.yield %x1 : !qco.qubit
+        }
+        qco.sink %m1 : !qco.qubit
+        qco.sink %p2 : !qco.qubit
+        return %c : i1
+      }
+    }
+  )mlir",
+           },
+           Case{
+               .name = "NestedIf",
+               .program = R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %m0 = qco.alloc : !qco.qubit
+        %p0 = qco.alloc : !qco.qubit
+        %m1, %c = qco.measure %m0 : !qco.qubit
+        %p1 = qco.h %p0 : !qco.qubit
+        %p2 = qco.if %c args(%x0 = %p1) -> (!qco.qubit) {
+          %x1 = qco.x %x0 : !qco.qubit
+          %x2 = qco.if %c args(%y0 = %x1) -> (!qco.qubit) {
+            %y1 = qassert.sup %y0 : !qco.qubit
+            qco.yield %y1 : !qco.qubit
+          } else args(%y0 = %x1) {
+            qco.yield %y0 : !qco.qubit
+          }
+          qco.yield %x2 : !qco.qubit
+        } else args(%x0 = %p1) {
+          qco.yield %x0 : !qco.qubit
+        }
+        qco.sink %m1 : !qco.qubit
+        qco.sink %p2 : !qco.qubit
+        return %c : i1
+      }
+    }
+  )mlir",
+           },
+       }) {
+    SCOPED_TRACE(name);
+    auto moduleOp = parse(program);
+    ASSERT_TRUE(moduleOp);
+
+    ASSERT_TRUE(runPass(*moduleOp, qco::createRemoveDeadGates()).succeeded());
+
+    EXPECT_EQ(count<qassert::SupOp>(*moduleOp), 1);
+    EXPECT_EQ(count<qco::HOp>(*moduleOp), 1);
+  }
+}
 
 TEST_F(QAssertOptimizationTest, ChainedAssertionsSurviveCleanup) {
   // Bell pair, then all four assertions directly after each other.
@@ -430,5 +538,275 @@ TEST_F(QAssertOptimizationTest, CleanupCancelsPairsWithoutAssertions) {
   EXPECT_EQ(count<qco::CtrlOp>(*moduleOp), 0);
   EXPECT_EQ(count<qco::YOp>(*moduleOp), 1);
 }
+
+//===----------------------------------------------------------------------===//
+// QCO pipelines
+//===----------------------------------------------------------------------===//
+
+/// Counts of the operation kinds that the control test compares.
+struct KindCounts {
+  size_t h;
+  size_t ctrl;
+  size_t rx;
+  size_t x;
+  size_t ifs;
+  size_t allocs;
+};
+
+/// A QCO pipeline from `mqt/Support/Passes.h`.
+struct PipelineCase {
+  const char* name;
+  void (*populate)(OpPassManager&);
+  /// The kinds that the pipeline must reduce in PIPELINE_PROGRAM without its
+  /// assertions (true = must reduce).
+  struct {
+    bool h;
+    bool ctrl;
+    bool rx;
+    bool x;
+    bool ifs;
+    bool allocs;
+  } reduces;
+  /// Whether the pipeline cancels the controlled and X pairs completely.
+  bool cancelsPairs;
+};
+
+class QAssertPipelineTest : public QAssertOptimizationTest,
+                            public ::testing::WithParamInterface<PipelineCase> {
+};
+
+/// A program in which each assertion sits between two gates that the
+/// pipelines would cancel or merge without it. Two more assertions sit before a
+/// sink: one after an h that remove-dead-gates would remove, and one on a qubit
+/// that the cleanup would remove as unused.
+constexpr const char* PIPELINE_PROGRAM = R"mlir(
+    module {
+      func.func private @check(%q0 : !qco.qubit) -> !qco.qubit {
+        %t = arith.constant 0.5 : f64
+        %q1 = qco.rx(%t) %q0 : !qco.qubit
+        // No pass evaluates assertions, so the reference need not match.
+        %q2 = qassert.eq %q1 == [0.707, 0.707] : !qco.qubit
+        %q3 = qco.rx(%t) %q2 : !qco.qubit
+        return %q3 : !qco.qubit
+      }
+      func.func @main() -> (i1, i1, i1) {
+        %a0 = qco.alloc : !qco.qubit
+        %b0 = qco.alloc : !qco.qubit
+        %m0 = qco.alloc : !qco.qubit
+        %a1 = qco.h %a0 : !qco.qubit
+        %a2 = qassert.sup %a1 : !qco.qubit
+        %a3 = qco.h %a2 : !qco.qubit
+        %a4, %b1 = qco.ctrl(%a3) targets (%s0 = %b0) {
+          %s1 = qco.x %s0 : !qco.qubit
+          qco.yield %s1 : !qco.qubit
+        } : ({!qco.qubit}, {!qco.qubit})
+        %a5, %b2 = qassert.ent %a4, %b1 : !qco.qubit, !qco.qubit
+        %a6, %b3 = qco.ctrl(%a5) targets (%s0 = %b2) {
+          %s1 = qco.x %s0 : !qco.qubit
+          qco.yield %s1 : !qco.qubit
+        } : ({!qco.qubit}, {!qco.qubit})
+        %m1 = qco.h %m0 : !qco.qubit
+        %m2, %c = qco.measure %m1 : !qco.qubit
+        %b4 = qco.if %c args(%x0 = %b3) -> (!qco.qubit) {
+          %x1 = qco.x %x0 : !qco.qubit
+          %x2 = qassert.span ["0", "1"] %x1 : !qco.qubit
+          %x3 = qco.x %x2 : !qco.qubit
+          qco.yield %x3 : !qco.qubit
+        } else args(%x0 = %b3) {
+          qco.yield %x0 : !qco.qubit
+        }
+        %a7 = func.call @check(%a6) : (!qco.qubit) -> !qco.qubit
+        %a8, %ra = qco.measure %a7 : !qco.qubit
+        %b5, %rb = qco.measure %b4 : !qco.qubit
+        qco.sink %a8 : !qco.qubit
+        qco.sink %b5 : !qco.qubit
+        qco.sink %m2 : !qco.qubit
+        %u0 = qco.alloc : !qco.qubit
+        %u1 = qco.h %u0 : !qco.qubit
+        %u2 = qassert.span ["0", "1"] %u1 : !qco.qubit
+        qco.sink %u2 : !qco.qubit
+        %v0 = qco.alloc : !qco.qubit
+        %v1 = qassert.span ["0"] %v0 : !qco.qubit
+        qco.sink %v1 : !qco.qubit
+        return %c, %ra, %rb : i1, i1, i1
+      }
+    }
+  )mlir";
+
+// Assertions are pure wire operations, so a QCO pass could remove them or
+// move gates across them. Without the assertions, every pipeline changes
+// PIPELINE_PROGRAM (see PipelineChangesProgramWithoutAssertions).
+TEST_P(QAssertPipelineTest, KeepsEveryAssertionOnItsWire) {
+  auto moduleOp = parse(PIPELINE_PROGRAM);
+  ASSERT_TRUE(moduleOp);
+
+  PassManager pm(context.get());
+  GetParam().populate(pm);
+  ASSERT_TRUE(pm.run(*moduleOp).succeeded());
+  ASSERT_TRUE(qco::verifyLinearity(*moduleOp).succeeded());
+
+  auto sups = collect<qassert::SupOp>(*moduleOp);
+  auto ents = collect<qassert::EntOp>(*moduleOp);
+  auto eqs = collect<qassert::EqOp>(*moduleOp);
+  auto spans = collect<qassert::SpanOp>(*moduleOp);
+  ASSERT_EQ(sups.size(), 1);
+  ASSERT_EQ(ents.size(), 1);
+  ASSERT_EQ(eqs.size(), 1);
+  ASSERT_EQ(spans.size(), 3);
+
+  // Each qubit of an assertion must come from the first gate of its pair and
+  // go on to the second gate.
+  const auto expectBetween = [](Operation* assertion, auto isFirst,
+                                auto isSecond) {
+    SCOPED_TRACE(assertion->getName().getStringRef().str());
+    Operation* first = assertion->getOperand(0).getDefiningOp();
+    ASSERT_NE(first, nullptr);
+    EXPECT_TRUE(isFirst(first));
+    ASSERT_TRUE(assertion->getResult(0).hasOneUse());
+    Operation* second = *assertion->getResult(0).getUsers().begin();
+    EXPECT_TRUE(isSecond(second));
+    for (size_t i = 1; i < assertion->getNumOperands(); ++i) {
+      EXPECT_EQ(assertion->getOperand(i).getDefiningOp(), first);
+      ASSERT_TRUE(assertion->getResult(i).hasOneUse());
+      EXPECT_EQ(*assertion->getResult(i).getUsers().begin(), second);
+    }
+  };
+  const auto isH = [](Operation* op) { return isa<qco::HOp>(op); };
+  const auto isCtrl = [](Operation* op) { return isa<qco::CtrlOp>(op); };
+  const auto isRX = [](Operation* op) { return isa<qco::RXOp>(op); };
+  const auto isX = [](Operation* op) { return isa<qco::XOp>(op); };
+  expectBetween(sups.front(), isH, isH);
+  expectBetween(ents.front(), isCtrl, isCtrl);
+  expectBetween(eqs.front(), isRX, isRX);
+  // reuse-qubits replaces a sink followed by an allocation with a reset.
+  const auto isSinkOrReset = [](Operation* op) {
+    return isa<qco::SinkOp, qco::ResetOp>(op);
+  };
+  const auto isAllocOrReset = [](Operation* op) {
+    return isa<qco::AllocOp, qco::ResetOp>(op);
+  };
+  // The span in the qco.if, and the two before a sink: after the h it allows
+  // two states, after the allocation only "0".
+  const auto inIf = [](qassert::SpanOp span) {
+    return span->getParentOfType<qco::IfOp>() != nullptr;
+  };
+  const auto beforeSink = [&](size_t numStates) {
+    return llvm::find_if(spans, [&](qassert::SpanOp span) {
+      return !inIf(span) && span.getStates().size() == numStates;
+    });
+  };
+  auto* spanInIf = llvm::find_if(spans, inIf);
+  auto* spanAfterH = beforeSink(2);
+  auto* spanAfterAlloc = beforeSink(1);
+  ASSERT_NE(spanInIf, spans.end());
+  ASSERT_NE(spanAfterH, spans.end());
+  ASSERT_NE(spanAfterAlloc, spans.end());
+  expectBetween(*spanInIf, isX, isX);
+  expectBetween(*spanAfterH, isH, isSinkOrReset);
+  expectBetween(*spanAfterAlloc, isAllocOrReset, isSinkOrReset);
+}
+
+// Control for KeepsEveryAssertionOnItsWire: without the assertions, each
+// pipeline changes the program, so the assertions are what keeps it.
+TEST_P(QAssertPipelineTest, PipelineChangesProgramWithoutAssertions) {
+  auto moduleOp = parse(PIPELINE_PROGRAM);
+  ASSERT_TRUE(moduleOp);
+  SmallVector<Operation*> assertionOps;
+  moduleOp->walk([&](Operation* op) {
+    if (isa<qassert::QAssertDialect>(op->getDialect())) {
+      assertionOps.push_back(op);
+    }
+  });
+  for (Operation* op : assertionOps) {
+    op->replaceAllUsesWith(op->getOperands());
+    op->erase();
+  }
+
+  const auto countKinds = [&] {
+    return KindCounts{
+        .h = count<qco::HOp>(*moduleOp),
+        .ctrl = count<qco::CtrlOp>(*moduleOp),
+        .rx = count<qco::RXOp>(*moduleOp),
+        .x = count<qco::XOp>(*moduleOp),
+        .ifs = count<qco::IfOp>(*moduleOp),
+        .allocs = count<qco::AllocOp>(*moduleOp),
+    };
+  };
+  const auto before = countKinds();
+
+  PassManager pm(context.get());
+  GetParam().populate(pm);
+  ASSERT_TRUE(pm.run(*moduleOp).succeeded());
+
+  const auto after = countKinds();
+  const auto& reduces = GetParam().reduces;
+  if (reduces.h) {
+    EXPECT_LT(after.h, before.h);
+  }
+  if (reduces.ctrl) {
+    EXPECT_LT(after.ctrl, before.ctrl);
+  }
+  if (reduces.rx) {
+    EXPECT_LT(after.rx, before.rx);
+  }
+  if (reduces.x) {
+    EXPECT_LT(after.x, before.x);
+  }
+  if (reduces.ifs) {
+    EXPECT_LT(after.ifs, before.ifs);
+  }
+  if (reduces.allocs) {
+    EXPECT_LT(after.allocs, before.allocs);
+  }
+  if (GetParam().cancelsPairs) {
+    EXPECT_EQ(after.ctrl, 0);
+    EXPECT_EQ(after.x, 0);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SharedPipelines, QAssertPipelineTest,
+    ::testing::Values(
+        // Removes the qubit that only the last span uses.
+        PipelineCase{
+            .name = "Cleanup",
+            .populate =
+                [](OpPassManager& pm) { populateQCOCleanupPipeline(pm); },
+            .reduces = {.h = false,
+                        .ctrl = false,
+                        .rx = false,
+                        .x = false,
+                        .ifs = false,
+                        .allocs = true},
+            .cancelsPairs = false,
+        },
+        // Cancels or merges the pairs around sup, ent, eq, and the span in the
+        // qco.if.
+        PipelineCase{
+            .name = "DefaultOptimization",
+            .populate = populateDefaultQCOOptimizationPipeline,
+            .reduces = {.h = true,
+                        .ctrl = true,
+                        .rx = true,
+                        .x = true,
+                        .ifs = true,
+                        .allocs = false},
+            .cancelsPairs = true,
+        },
+        // Removes the h before the span that precedes a sink.
+        PipelineCase{
+            .name = "QubitReuse",
+            .populate = populateQubitReusePipeline,
+            .reduces = {.h = true,
+                        .ctrl = false,
+                        .rx = false,
+                        .x = false,
+                        .ifs = false,
+                        .allocs = false},
+            .cancelsPairs = false,
+        }),
+    [](const ::testing::TestParamInfo<PipelineCase>& info) {
+      return std::string(info.param.name);
+    });
 
 } // namespace
