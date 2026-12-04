@@ -186,7 +186,8 @@ TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsObservedGates) {
 }
 
 TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsAssertionInIf) {
-  // The if contains only the assertion. Its read effect must keep the if.
+  // The if contains only the assertion, which remove-dead-gates does not
+  // erase, so the pass must keep the if.
   auto moduleOp = parse(withAssertion(R"mlir(
     module {
       func.func @main() -> i1 {
