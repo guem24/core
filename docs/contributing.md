@@ -191,7 +191,7 @@ instructions on how to set up your development environment.
 
 Building the project requires a C++20-capable
 [C++ compiler](https://en.wikipedia.org/wiki/List_of_compilers#C++_compilers)
-and [CMake](https://cmake.org/) 3.28 or newer. As of September 2026, our CI
+and [CMake](https://cmake.org/) 3.29 or newer. As of September 2026, our CI
 pipeline on GitHub continuously tests the library across the following matrix of
 systems and compilers:
 
@@ -295,6 +295,13 @@ the project as described above:
 
 ```console
 ctest --preset release
+```
+
+CTest runs most GoogleTest cases in groups. To rerun a single case, use the
+executable from the failed group with `--gtest_filter`.
+
+```console
+build/release/test/dd/mqt-core-dd-test --gtest_filter=DDPackageTest.GroverRetainsCompactAccurateState
 ```
 
 :::{tip}
@@ -573,7 +580,7 @@ manages Python packages, not these system tools.
 
 LLVM/MLIR must also be installed as described in {ref}`setting-up-mlir`.
 
-See {doc}`development` for Core's documentation validation and local-device
+See {doc}`development` for MQT Core's documentation validation and local-device
 execution contract.
 
 Omit `--non-interactive` to serve the documentation while editing. To check
@@ -613,8 +620,9 @@ finding the cause of certain failures:
   [pre-commit.ci](https://pre-commit.ci) bot. The individual log messages
   frequently provide helpful suggestions on how to fix the warnings.
 
-- If the {code}`docs/readthedocs.org:\*` check fails, the documentation could
-  not be built properly. Inspect the corresponding log file for any errors.
+- If the docs job in **CI** fails, inspect its build log. The **🚦 Check**
+  includes documentation validation. For upload errors, inspect the
+  **Publish documentation** workflow run.
 
 (maintaining-changelog-upgrade-guide)=
 

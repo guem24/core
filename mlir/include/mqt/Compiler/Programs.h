@@ -11,6 +11,7 @@
 #pragma once
 
 #include "mqt/Compiler/CompilationOptions.h"
+#include "mqt/Dialect/QIR/Utils/QIRProfile.h"
 
 #include "capnp/message.h"
 #include "jeff.capnp.h"
@@ -20,6 +21,7 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/Support/Error.h"
 #include "llvm/Support/LogicalResult.h"
 
 #include <concepts>
@@ -37,6 +39,7 @@
 #include <vector>
 
 namespace llvm {
+class SourceMgr;
 class raw_ostream;
 } // namespace llvm
 
@@ -49,6 +52,14 @@ class OpenQASMProgram;
 class IQMJSONProgram;
 class QIRProgram;
 class TargetEnvironment;
+class CompilerTarget;
+
+/// Quantum operation families accepted by the typed program constructors.
+enum class ProgramDialect : uint8_t { QC, QCO };
+
+/// Whether the module contains operations of this family. QCO includes QTensor.
+[[nodiscard]] bool containsProgramOperations(ModuleOp moduleOp,
+                                             ProgramDialect dialect);
 
 /// A value for a scalar or statically sized one-dimensional f64 input.
 using ParameterValue = std::variant<std::vector<double>, double>;
@@ -94,14 +105,6 @@ private:
   QuantumProgramInfo info_;
 };
 
-/// The QIR profile represented by a QIR program.
-enum class QIRProfile : uint8_t {
-  /// The QIR Base Profile.
-  Base,
-  /// The QIR Adaptive Profile.
-  Adaptive,
-};
-
 /// Formats accepted and produced by the default compiler pipeline.
 enum class ProgramFormat : uint8_t {
   /// QC directly after frontend import, without any compiler pass.
@@ -122,6 +125,8 @@ enum class ProgramFormat : uint8_t {
   QIRAdaptive,
   /// An IQM circuit with physical PRX/CZ gates and terminal readout.
   IQMJSON,
+  /// OpenQASM 2 with bound parameters.
+  OpenQASM2,
 };
 
 /// A move-aware MLIR program with a shared dialect context.
@@ -197,7 +202,7 @@ public:
   [[nodiscard]] const std::string& str() const noexcept;
 
   /// Write the OpenQASM source to a file.
-  [[nodiscard]] LogicalResult write(const std::filesystem::path& path) const;
+  [[nodiscard]] llvm::Error write(const std::filesystem::path& path) const;
 
 private:
   std::string source_;
@@ -218,7 +223,7 @@ public:
   [[nodiscard]] const std::string& str() const noexcept { return source_; }
 
   /// Write the IQM JSON source to a file.
-  [[nodiscard]] LogicalResult write(const std::filesystem::path& path) const;
+  [[nodiscard]] llvm::Error write(const std::filesystem::path& path) const;
 
 private:
   std::string source_;
@@ -230,24 +235,29 @@ public:
   explicit QCProgram(Storage storage) : Program(std::move(storage)) {}
 
   /// Parse QC MLIR assembly.
-  [[nodiscard]] static FailureOr<QCProgram>
+  [[nodiscard]] static llvm::Expected<QCProgram>
   fromMLIRString(std::string_view source);
 
   /// Parse QC MLIR assembly from a file.
-  [[nodiscard]] static FailureOr<QCProgram>
+  [[nodiscard]] static llvm::Expected<QCProgram>
   fromMLIRFile(const std::filesystem::path& path);
 
   /// Translate supported OpenQASM source to QC.
   ///
   /// Accepts versionless input and versions 2.0, 3.0, and 3.1.
-  [[nodiscard]] static FailureOr<QCProgram>
+  [[nodiscard]] static llvm::Expected<QCProgram>
   fromOpenQASMString(std::string_view source);
 
   /// Translate a supported OpenQASM file to QC.
   ///
   /// Accepts versionless input and versions 2.0, 3.0, and 3.1.
-  [[nodiscard]] static FailureOr<QCProgram>
+  [[nodiscard]] static llvm::Expected<QCProgram>
   fromOpenQASMFile(const std::filesystem::path& path);
+
+  /// Translate OpenQASM source buffers in a caller-owned compiler context.
+  [[nodiscard]] static FailureOr<QCProgram>
+  fromOpenQASM(llvm::SourceMgr& sourceMgr,
+               std::shared_ptr<MLIRContext> context);
 
   /// Take ownership of an MLIR module that contains a QC program.
   ///
@@ -291,36 +301,60 @@ public:
         std::map<std::string, ParameterValue>(values.begin(), values.end()));
   }
 
-  /// Run the standard QC cleanup passes in place.
+  /// Fold classical values and remove structural scaffolding in place.
+  ///
+  /// Preserve supplied unitary gates. Use explicit quantum optimization passes
+  /// to cancel, fuse, or specialize gates.
   [[nodiscard]] LogicalResult cleanup();
 
   /// Normalize scoped global phases in place.
   [[nodiscard]] LogicalResult normalizeGlobalPhases();
 
-  /// Consume this program and translate it to portable OpenQASM 3.1.
+  /// Consume this program and translate it to portable OpenQASM 3.
   ///
-  /// Run QC cleanup before export. The program is consumed even when export
-  /// fails; call copy() first to preserve it.
-  [[nodiscard]] FailureOr<OpenQASMProgram> intoOpenQASM3() &&;
+  /// Promote eligible classical storage to SSA values before translation.
+  /// Export consumes the program even on failure. Call copy() first to preserve
+  /// it.
+  [[nodiscard]] FailureOr<OpenQASMProgram>
+  intoOpenQASM3(const TargetEnvironment* environment = nullptr) &&;
+
+  /// Consume this program and emit OpenQASM 2.
+  ///
+  /// Normalize and discard program-wide phase. Keep device indices and gate
+  /// calls; reject unsupported control flow, assignments, and modifiers.
+  [[nodiscard]] FailureOr<OpenQASMProgram>
+  intoOpenQASM2(const TargetEnvironment* environment = nullptr) &&;
 
   /// Consume this program and convert it to QCO.
   [[nodiscard]] FailureOr<QCOProgram> intoQCO() &&;
 
   /// Consume this program and lower it to QIR.
   ///
-  /// Entry results must be direct measurements or CBit registers. Other scalar
-  /// outputs are unsupported. The generated QIR returns a zero execution
-  /// status. Base conversion unrolls static counted loops, allowing at most
-  /// one billion cloned body operations, and rejects runtime-dependent loops.
-  /// Adaptive conversion retains loops.
-  [[nodiscard]] FailureOr<QIRProgram> intoQIR(QIRProfile profile) &&;
+  /// Entry results may be direct measurements or CBit registers. Adaptive
+  /// Profile also supports computed Boolean results. Other scalar outputs are
+  /// unsupported. The generated QIR returns a zero execution status.
+  /// Base conversion requires straight-line quantum operations;
+  /// Adaptive conversion retains loops. Calls with quantum-register arguments
+  /// must be inlined.
+  /// Use runDefaultPipeline for compilation before export.
+  [[nodiscard]] FailureOr<QIRProgram>
+  intoQIR(QIRProfile profile,
+          const TargetEnvironment* environment = nullptr) &&;
 
-  /// Return the static gate count of the entry-point IR.
+  /// Consume this program and serialize PRX/CZ gates and readout as IQM JSON.
+  ///
+  /// Qubits must be static target sites and every output bit must have one
+  /// terminal measurement. Normalize and discard entry-point global phases.
+  /// No routing, gate synthesis, or optimization is performed.
+  [[nodiscard]] FailureOr<IQMJSONProgram>
+  intoIQMJSON(const CompilerTarget& target) &&;
+
+  /// Return MQT Core's static gate count of the entry-point IR.
   ///
   /// Unitary operations, measurements, and resets each count once. Barriers
-  /// are excluded. Modifiers and calls count atomically. Gates in every
-  /// control-flow region count once, regardless of runtime paths or loop
-  /// iterations.
+  /// are excluded. Each modifier or call counts once without expanding its
+  /// body. Gates in every control-flow region count once, regardless of runtime
+  /// paths or loop iterations.
   [[nodiscard]] size_t numGates() const;
 
   /// Count gates acting on exactly one qubit.
@@ -355,11 +389,11 @@ public:
 class QCOProgram final : public Program {
 public:
   /// Parse QCO MLIR assembly.
-  [[nodiscard]] static FailureOr<QCOProgram>
+  [[nodiscard]] static llvm::Expected<QCOProgram>
   fromMLIRString(std::string_view source);
 
   /// Parse QCO MLIR assembly from a file.
-  [[nodiscard]] static FailureOr<QCOProgram>
+  [[nodiscard]] static llvm::Expected<QCOProgram>
   fromMLIRFile(const std::filesystem::path& path);
 
   /// Take ownership of an MLIR module that contains a QCO program.
@@ -399,16 +433,29 @@ public:
         std::map<std::string, ParameterValue>(values.begin(), values.end()));
   }
 
-  /// Run the standard QCO cleanup passes in place.
+  /// Fold classical values and remove structural scaffolding in place.
+  ///
+  /// Preserve supplied unitary gates. Use explicit quantum optimization passes
+  /// to cancel, fuse, or specialize gates.
   [[nodiscard]] LogicalResult cleanup();
 
   /// Normalize scoped global phases in place.
   [[nodiscard]] LogicalResult normalizeGlobalPhases();
 
   /// Run an MLIR textual QCO pass pipeline in place.
+  ///
+  /// A supplied environment replaces the module's target environment after
+  /// parsing succeeds and remains attached for subsequent passes. Otherwise,
+  /// retain the existing environment. Set preservesLayout only when the passes
+  /// keep wire and site identities or update the layout to reflect changes;
+  /// otherwise clear the layout.
+  /// Execution failure can leave partial changes; copy the program to preserve
+  /// the input.
   [[nodiscard]] LogicalResult
   runPassPipeline(std::string_view pipeline,
-                  const CompilationOptions& options = {});
+                  const CompilationOptions& options = {},
+                  const TargetEnvironment* environment = nullptr,
+                  bool preservesLayout = false);
 
   /// Merge consecutive single-qubit rotation gates.
   [[nodiscard]] LogicalResult mergeSingleQubitRotationGates();
@@ -431,14 +478,17 @@ public:
 
   /// Decompose gates that act on at least @p minQubits qubits.
   ///
-  /// Supports controlled X/Y/Z/SWAP and RX/RY/RZ gates, `qco.rccx`, and
-  /// constant-angle phase gates. @p minQubits must be at least 3; default 3
-  /// means wider than two-qubit.
+  /// Supports controlled X/Y/Z/P/SWAP and RX/RY/RZ gates and `qco.rccx`.
+  /// Phase and rotation angles may be constants or runtime values.
+  /// @p minQubits must be at least 3. The pass borrows and restores ancilla
+  /// qubits when this reduces the estimated entangling cost.
   [[nodiscard]] LogicalResult decomposeMultiControlled(uint64_t minQubits = 3);
 
   /// Compile for a target and attach layout metadata when possible.
   ///
-  /// Reject a program with attached layout metadata. Do not rely on the program
+  /// Compose an attached layout without sites, such as an imported Qiskit
+  /// layout, with placement and routing when every qubit is allocated in the
+  /// entry block. Reject other layout metadata. Do not rely on the program
   /// contents if compilation fails.
   [[nodiscard]] LogicalResult
   compileForTarget(const TargetEnvironment& environment,
@@ -446,20 +496,23 @@ public:
 
   /// Synthesize native operations without routing.
   ///
-  /// Dynamic qubits require all-to-all connectivity and receive layout metadata
-  /// when possible. Static qubits keep their device site IDs and must fit the
-  /// target topology. Do not rely on the program contents if synthesis fails.
+  /// For device targets, allocated program qubits require all-to-all
+  /// connectivity and receive layout metadata when possible. Static references
+  /// keep their device site IDs and must fit the target topology. Do not rely
+  /// on the program contents if synthesis fails.
   [[nodiscard]] LogicalResult
   synthesizeForTarget(const TargetEnvironment& environment,
                       const CompilationOptions& options = {});
 
   /// Consume this program and convert it to QC.
+  ///
+  /// Expand virtual resonator couplings using the attached execution target.
   [[nodiscard]] FailureOr<QCProgram> intoQC() &&;
 
   /// Consume this program and convert it to `jeff` MLIR.
   [[nodiscard]] FailureOr<JeffProgram> intoJeff() &&;
 
-  /// Return the static entry-point gate count.
+  /// Return MQT Core's static entry-point gate count.
   ///
   /// Uses the rules of QCProgram::numGates().
   [[nodiscard]] size_t numGates() const;
@@ -499,16 +552,16 @@ public:
   /// Deserialize an existing jeff message.
   ///
   /// Keep the reader's backing storage alive and unchanged until this function
-  /// returns. Return failure and emit a diagnostic if deserialization fails.
-  [[nodiscard]] static FailureOr<JeffProgram>
+  /// returns. Return an owned error if deserialization fails.
+  [[nodiscard]] static llvm::Expected<JeffProgram>
   fromMessage(::jeff::Module::Reader module);
 
   /// Deserialize a `jeff` binary buffer.
-  [[nodiscard]] static FailureOr<JeffProgram>
+  [[nodiscard]] static llvm::Expected<JeffProgram>
   fromBytes(std::span<const std::byte> bytes);
 
   /// Deserialize a `jeff` binary file.
-  [[nodiscard]] static FailureOr<JeffProgram>
+  [[nodiscard]] static llvm::Expected<JeffProgram>
   fromFile(const std::filesystem::path& path);
 
   /// Create an independent `jeff` program copy.
@@ -522,7 +575,7 @@ public:
   /// Keep the message alive and unchanged while using its root or the views
   /// returned by `getSegmentsForOutput()`. Discard the message if encoding
   /// fails.
-  void toMessage(capnp::MessageBuilder& message) const;
+  [[nodiscard]] LogicalResult toMessage(capnp::MessageBuilder& message) const;
 
   /// Serialize this program to a binary `jeff` buffer.
   ///
@@ -584,11 +637,11 @@ using CompilerProgram =
     std::variant<QCProgram, QCOProgram, JeffProgram, OpenQASMProgram,
                  QIRProgram, IQMJSONProgram>;
 
-/// Run the coordinated default compiler pipeline.
+/// Run the default compiler pipeline.
 ///
 /// The supplied program is consumed. Call `copy()` before this function
 /// when the source program must remain available for another pipeline branch.
-[[nodiscard]] FailureOr<CompilerProgram>
+[[nodiscard]] llvm::Expected<CompilerProgram>
 runDefaultPipeline(CompilerInput program, ProgramFormat output,
                    std::string_view qcoPipeline = "mqt-qco-default",
                    const CompilationOptions& options = {});
@@ -597,16 +650,16 @@ runDefaultPipeline(CompilerInput program, ProgramFormat output,
 ///
 /// QCImport and raw QCO stop before target compilation and are not accepted.
 /// The environment must include the requested output's lowering constraints.
-[[nodiscard]] FailureOr<CompilerProgram>
+[[nodiscard]] llvm::Expected<CompilerProgram>
 runDefaultPipeline(CompilerInput program, ProgramFormat output,
                    const TargetEnvironment& environment,
                    const CompilationOptions& options = {});
 
-/// Run the coordinated default compiler pipeline for a target.
+/// Run the default compiler pipeline for a target.
 ///
 /// The supplied program is consumed. Call `copy()` before this function
 /// when the source program must remain available for another pipeline branch.
-[[nodiscard]] FailureOr<CompilerProgram>
+[[nodiscard]] llvm::Expected<CompilerProgram>
 runDefaultPipeline(CompilerInput program, const TargetEnvironment& environment,
                    const CompilationOptions& options = {});
 

@@ -8,6 +8,8 @@
  * Licensed under the MIT License
  */
 
+#include "mqt/Dialect/MQT/IR/MQTAttributes.h"
+#include "mqt/Dialect/MQT/IR/PayloadVersion.h"
 #include "mqt/Dialect/QIR/QIRDefinitions.h"
 #include "mqt/Dialect/QIR/Transforms/Passes.h"
 #include "mqt/Dialect/QIR/Utils/QIRUtils.h"
@@ -44,12 +46,14 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Support/VersionTuple.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -118,9 +122,15 @@ protected:
       return;
     }
 
+    const bool adaptive = profile == QIRProfile::Adaptive;
+    if (!adaptive && failed(verifyBaseInstructions(main))) {
+      signalPassFailure();
+      return;
+    }
+
     HelperCalls helpers(getOperation());
     Metadata metadata;
-    if (useAdaptive) {
+    if (adaptive) {
       collectAdaptiveFeatures(main, helpers, metadata);
     }
     if (failed(collectResourceCapacities(getOperation(), helpers, metadata))) {
@@ -128,14 +138,40 @@ protected:
       return;
     }
     IRRewriter rewriter(&getContext());
-    setMetadata(main, metadata, rewriter);
+    if (failed(setMetadata(main, metadata, rewriter))) {
+      signalPassFailure();
+    }
   }
 
 private:
   /// Replace QIR profile metadata while preserving unrelated attributes.
-  void setMetadata(LLVM::LLVMFuncOp& main, const Metadata& metadata,
-                   IRRewriter& rewriter) {
+  LogicalResult setMetadata(LLVM::LLVMFuncOp& main, const Metadata& metadata,
+                            IRRewriter& rewriter) {
     auto m = getOperation();
+    uint32_t minorVersion = metadata.useArrays || metadata.useDynamicQubit ||
+                                    metadata.useDynamicResult
+                                ? 1
+                                : 0;
+    if (auto target =
+            m->getAttrOfType<mqt::TargetEnvAttr>(mqt::TargetEnvAttr::name)) {
+      const auto format = target.getPayloadSpecification().getFormat();
+      if (format.getId().getValue() == "qir") {
+        const auto accepted =
+            mqt::PayloadVersionRange::parse(format.getVersion().getValue());
+        const auto selected =
+            accepted && accepted->withinMajor(2)
+                ? accepted->select(
+                      {llvm::VersionTuple(2, 0), llvm::VersionTuple(2, 1)},
+                      llvm::VersionTuple(2, minorVersion))
+                : std::nullopt;
+        if (!selected) {
+          return m.emitError(
+              "no known QIR version satisfies the program and target payload");
+        }
+        minorVersion = selected->getMinor().value_or(0);
+      }
+    }
+
     const auto createFlag = [&](LLVM::ModFlagBehavior behavior, StringRef name,
                                 Attribute value) {
       return LLVM::ModuleFlagAttr::get(m->getContext(), behavior,
@@ -170,7 +206,8 @@ private:
             {::qir::OUTPUT_LABELING_SCHEMA_ATTR, ::qir::LABELED_SCHEMA}),
         rewriter.getStrArrayAttr({
             ::qir::QIR_PROFILES_ATTR,
-            useAdaptive ? ::qir::ADAPTIVE_PROFILE : ::qir::BASE_PROFILE,
+            profile == QIRProfile::Adaptive ? ::qir::ADAPTIVE_PROFILE
+                                            : ::qir::BASE_PROFILE,
         }),
         rewriter.getStrArrayAttr(
             {"required_num_qubits", std::to_string(metadata.numQubits)}),
@@ -185,19 +222,22 @@ private:
     SmallVector<Attribute> flags = collectUnrelatedModuleFlags(m, rewriter);
     flags.append({
         createI32Flag(LLVM::ModFlagBehavior::Error, "qir_major_version", 2),
-        createI32Flag(LLVM::ModFlagBehavior::Max, "qir_minor_version", 1),
+        createI32Flag(LLVM::ModFlagBehavior::Max, "qir_minor_version",
+                      static_cast<int32_t>(minorVersion)),
         createBoolFlag(LLVM::ModFlagBehavior::Error, "dynamic_qubit_management",
                        metadata.useDynamicQubit),
         createBoolFlag(LLVM::ModFlagBehavior::Error,
                        "dynamic_result_management", metadata.useDynamicResult),
     });
 
-    if (useAdaptive) {
+    if (profile == QIRProfile::Adaptive) {
       flags.emplace_back(
           createI32Flag(LLVM::ModFlagBehavior::Error, "backwards_branching",
                         static_cast<int32_t>(metadata.backwardsBranching)));
-      flags.emplace_back(createBoolFlag(LLVM::ModFlagBehavior::Error, "arrays",
-                                        metadata.useArrays));
+      if (metadata.useArrays) {
+        flags.emplace_back(
+            createBoolFlag(LLVM::ModFlagBehavior::Error, "arrays", true));
+      }
       if (metadata.usesIRFunctions) {
         flags.emplace_back(
             createBoolFlag(LLVM::ModFlagBehavior::Error, "ir_functions", true));
@@ -226,6 +266,7 @@ private:
     setTypes("float_computations", metadata.floatingTypes);
     LLVM::ModuleFlagsOp::create(rewriter, m.getLoc(),
                                 rewriter.getArrayAttr(flags));
+    return success();
   }
 
   static bool isQIRModuleFlag(StringRef key) {
@@ -387,13 +428,21 @@ private:
           store->hasAttr(QIR_QUBIT_STORE_ATTR)) {
         qubits.insert(store.getValue());
       }
+      if (auto store = dyn_cast<LLVM::StoreOp>(operation);
+          store && !metadata.useDynamicResult &&
+          store->hasAttr(QIR_RESULT_STORE_ATTR)) {
+        results.insert(store.getValue());
+      }
       auto call = dyn_cast<LLVM::CallOp>(operation);
       if (!call || !call.getCallee()) {
         return;
       }
       if (!metadata.useDynamicQubit) {
+        auto declaration = helpers.lookup(call);
         for (auto [index, operand] : llvm::enumerate(call.getArgOperands())) {
-          if (isQubitOperand(*call.getCallee(), index)) {
+          if (isQubitOperand(*call.getCallee(), index) ||
+              (declaration && index < declaration.getNumArguments() &&
+               declaration.getArgAttr(index, QIR_QUBIT_ARG_ATTR))) {
             qubits.insert(operand);
           }
         }
@@ -522,11 +571,17 @@ private:
         if (auto call = dyn_cast<LLVM::CallOp>(operation)) {
           const auto name = call.getCallee();
           metadata.useDynamicQubit |=
-              name == QIR_QUBIT_ALLOC || name == QIR_QUBIT_ARRAY_ALLOC;
-          metadata.useDynamicResult |=
-              name == QIR_RESULT_ALLOC || name == QIR_RESULT_ARRAY_ALLOC;
-          metadata.useArrays |=
-              name == QIR_QUBIT_ARRAY_ALLOC || name == QIR_RESULT_ARRAY_ALLOC;
+              name == QIR_QUBIT_ALLOC || name == QIR_QUBIT_RELEASE ||
+              name == QIR_QUBIT_ARRAY_ALLOC || name == QIR_QUBIT_ARRAY_RELEASE;
+          metadata.useDynamicResult |= name == QIR_RESULT_ALLOC ||
+                                       name == QIR_RESULT_RELEASE ||
+                                       name == QIR_RESULT_ARRAY_ALLOC ||
+                                       name == QIR_RESULT_ARRAY_RELEASE;
+          metadata.useArrays |= name == QIR_QUBIT_ARRAY_ALLOC ||
+                                name == QIR_RESULT_ARRAY_ALLOC ||
+                                name == QIR_QUBIT_ARRAY_RELEASE ||
+                                name == QIR_RESULT_ARRAY_RELEASE ||
+                                name == QIR_RESULT_ARRAY_RECORD_OUTPUT;
         }
         returnCount += isa<LLVM::ReturnOp>(operation);
         metadata.usesMultipleTargetBranching |= isa<LLVM::SwitchOp>(operation);

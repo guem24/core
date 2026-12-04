@@ -21,8 +21,8 @@ if(TARGET MQT::CoreQDMI)
   endforeach()
   target_compile_definitions(mqt-core-qdmi-incompatible-client PRIVATE TEST_INCOMPATIBLE_DRIVER)
 
-  package_add_test_with_working_dir(mqt-core-qdmi-client-runtime-test MQT::CoreQDMI
-                                    "${CMAKE_CURRENT_BINARY_DIR}" test_client_runtime.cpp)
+  package_add_test(mqt-core-qdmi-client-runtime-test MQT::CoreQDMI WORKING_DIRECTORY
+                   "${CMAKE_CURRENT_BINARY_DIR}" test_client_runtime.cpp)
   target_link_libraries(mqt-core-qdmi-client-runtime-test PRIVATE LLVMSupport)
   target_compile_definitions(
     mqt-core-qdmi-client-runtime-test
@@ -36,10 +36,9 @@ if(TARGET MQT::CoreQDMI)
     GENERATE
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/qdmi.conf"
     CONTENT "$<TARGET_FILE:mqt-core-qdmi-session-device> TEST_SESSION test.example\n")
-  add_dependencies(mqt-core-qdmi-client-runtime-test qdmi_example_driver
-                   mqt-core-qdmi-incomplete-client mqt-core-qdmi-incompatible-client
-                   mqt-core-qdmi-session-device)
-  mqt_copy_qdmi_runtime(mqt-core-qdmi-client-runtime-test)
+  add_dependencies(
+    mqt-core-qdmi-client-runtime-test qdmi_example_driver mqt-core-qdmi-incomplete-client
+    mqt-core-qdmi-incompatible-client mqt-core-qdmi-session-device)
 
   package_add_test(${TARGET_NAME} MQT::CoreQDMI test_client.cpp)
   set(client_test_config "$<TARGET_FILE_DIR:${TARGET_NAME}>/client-test-catalog.json")
@@ -47,7 +46,8 @@ if(TARGET MQT::CoreQDMI)
     GENERATE
     OUTPUT "${client_test_config}"
     CONTENT
-      "{\n  \"schema-version\": 1,\n  \"qdmi\": {\n    \"devices\": [\n      {\"id\": \"test.unsupported-program-formats\", \"library\": \"$<TARGET_FILE_NAME:mqt-core-qdmi-session-device>\", \"prefix\": \"TEST_SESSION\"}\n    ]\n  }\n}\n")
+      "{\n  \"schema-version\": 1,\n  \"qdmi\": {\n    \"devices\": [\n      {\"id\": \"test.unsupported-program-formats\", \"library\": \"$<TARGET_FILE_NAME:mqt-core-qdmi-session-device>\", \"prefix\": \"TEST_SESSION\"}\n    ]\n  }\n}\n"
+  )
   add_custom_command(
     TARGET ${TARGET_NAME}
     POST_BUILD
@@ -57,9 +57,8 @@ if(TARGET MQT::CoreQDMI)
   target_compile_definitions(
     ${TARGET_NAME}
     PRIVATE "MQT_CORE_QDMI_CLIENT_TEST_CONFIG=\"${client_test_config}\"")
-  if(TARGET MQT::CoreQDMI_DDSIM_Device)
-    target_compile_definitions(${TARGET_NAME} PRIVATE MQT_CORE_QDMI_HAS_DDSIM_DEVICE)
-  endif()
   add_dependencies(${TARGET_NAME} mqt-core-qdmi-session-device)
   mqt_copy_qdmi_runtime(${TARGET_NAME})
+  # Both executables share one output directory and one runtime staging owner.
+  add_dependencies(mqt-core-qdmi-client-runtime-test ${TARGET_NAME})
 endif()

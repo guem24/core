@@ -10,6 +10,7 @@
 
 #include "OpenQASMToQCEmitter.h"
 
+#include "mqt/Compiler/Target.h"
 #include "mqt/Dialect/CBit/IR/CBitAttributes.h"
 #include "mqt/Dialect/CBit/IR/CBitOps.h"
 #include "mqt/Dialect/MQT/IR/MQTDialect.h"
@@ -48,7 +49,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/SaveAndRestore.h"
 
@@ -134,12 +134,8 @@ public:
                      bufferization::BufferizationDialect>();
     builder.setListener(&emissionBudget);
     builder.initialize();
-    for (const auto& gate : program.gates) {
-      customGateIndex.try_emplace(gate.name, &gate);
-      structuredGateCapabilities.try_emplace(
-          &gate, statementsRequireStructuredControlFlow(gate.body));
-    }
-    if (customGateIndex.contains("main")) {
+    if (llvm::any_of(program.gates,
+                     [](const auto& gate) { return gate.name == "main"; })) {
       // A dot cannot occur in a source gate identifier.
       cast<func::FuncOp>(builder.getInsertionBlock()->getParentOp())
           .setName("mqt.entry");
@@ -151,22 +147,28 @@ public:
       return nullptr;
     }
     auto entry = cast<func::FuncOp>(builder.getInsertionBlock()->getParentOp());
+    SmallVector<DictionaryAttr> attrs;
+    SmallVector<Location> locations;
     for (const auto id : program.inputs) {
       const auto& input = program.scalars[id];
-      const auto index = entry.getNumArguments();
-      auto attrs = builder.getDictionaryAttr({
+      attrs.push_back(builder.getDictionaryAttr({
           builder.getNamedAttr(
               mqt::MQTDialect::InputNameAttrHelper::getNameStr(),
               builder.getStringAttr(input.name)),
-      });
-      if (failed(entry.insertArgument(index, builder.getF64Type(), attrs,
-                                      getLocation(input.location)))) {
-        emitError(getLocation(input.location))
-            << "OpenQASM QC emission error: cannot create input '" << input.name
-            << "'";
-        return nullptr;
-      }
-      scalarValues[id] = entry.getArgument(index);
+      }));
+      locations.push_back(getLocation(input.location));
+    }
+    if (failed(entry.insertArguments(
+            SmallVector<unsigned>(attrs.size(), 0U),
+            SmallVector<Type>(attrs.size(), builder.getF64Type()), attrs,
+            locations))) {
+      emitError(entry.getLoc(),
+                "OpenQASM QC emission error: cannot create inputs");
+      return nullptr;
+    }
+    for (auto [id, argument] :
+         llvm::zip_equal(program.inputs, entry.getArguments())) {
+      scalarValues[id] = argument;
     }
     // Semantic analysis requires gate definitions to precede their callers.
     for (const auto& gate : program.gates) {
@@ -229,11 +231,11 @@ private:
   std::vector<Value> arrayValues_;
   llvm::DenseMap<frontend::ArrayId, Value> arraySnapshots_;
   llvm::DenseMap<frontend::ScalarId, Value> provenInductionValues;
-  DenseMap<const openqasm::frontend::GateDefinition*, bool>
-      structuredGateCapabilities;
-  llvm::StringMap<const openqasm::frontend::GateDefinition*> customGateIndex;
-  DenseMap<const openqasm::frontend::GateDefinition*, func::FuncOp>
-      customGateFunctions_;
+  struct EmittedGate {
+    func::FuncOp function;
+    bool hasStructuredControlFlow;
+  };
+  SmallVector<EmittedGate> customGates;
   bool emissionFailed = false;
   QCProgramBuilder::LoopBuilder* activeLoop = nullptr;
   SmallVector<frontend::ScalarId> breakSlots;
@@ -279,11 +281,6 @@ private:
     return isExactlyRepresentableAsDouble(magnitude);
   }
 
-  [[nodiscard]] const openqasm::frontend::GateDefinition*
-  findCustomGate(const StringRef name) const {
-    return customGateIndex.lookup(name);
-  }
-
   [[nodiscard]] bool statementsRequireStructuredControlFlow(
       const ArrayRef<openqasm::frontend::StatementId> statements) const {
     return llvm::any_of(statements, [&](const auto id) {
@@ -294,16 +291,14 @@ private:
       }
       const auto* application =
           std::get_if<openqasm::frontend::GateApplication>(&data);
-      const auto* callee = application == nullptr
-                               ? nullptr
-                               : findCustomGate(application->callee);
-      return callee != nullptr && gateRequiresStructuredControlFlow(*callee);
+      if (application != nullptr) {
+        if (const auto* id =
+                std::get_if<frontend::GateId>(&application->callee)) {
+          return customGates[*id].hasStructuredControlFlow;
+        }
+      }
+      return false;
     });
-  }
-
-  [[nodiscard]] bool gateRequiresStructuredControlFlow(
-      const openqasm::frontend::GateDefinition& gate) const {
-    return structuredGateCapabilities.lookup(&gate);
   }
 
   [[nodiscard]] bool
@@ -318,10 +313,11 @@ private:
       if (application == nullptr) {
         return false;
       }
-      if (const auto* callee = findCustomGate(application->callee)) {
-        return mqt::isUnitaryFunction(customGateFunctions_.lookup(callee));
+      if (const auto* gate =
+              std::get_if<frontend::GateId>(&application->callee)) {
+        return mqt::isUnitaryFunction(customGates[*gate].function);
       }
-      return openqasm::frontend::lookupGate(application->callee) != nullptr;
+      return true;
     });
   }
 
@@ -413,6 +409,10 @@ private:
                 return llvm::any_of(data.qubits, [](const auto& qubit) {
                   return qubit.kind == frontend::QubitReferenceKind::Hardware;
                 });
+              }
+              if constexpr (std::is_same_v<T, frontend::DelayStatement>) {
+                return data.qubit.kind ==
+                       frontend::QubitReferenceKind::Hardware;
               }
               return false;
             },
@@ -1011,9 +1011,10 @@ private:
     assert(uParameters.size() == 3);
     auto half = arith::ConstantFloatOp::create(
         opBuilder, loc, opBuilder.getF64Type(), APFloat(0.5));
-    Value result = arith::MulFOp::create(opBuilder, loc, uParameters[0], half);
+    Value result =
+        opBuilder.createOrFold<arith::MulFOp>(loc, uParameters[0], half);
     if (extraPhase) {
-      result = arith::AddFOp::create(opBuilder, loc, result, *extraPhase);
+      result = opBuilder.createOrFold<arith::AddFOp>(loc, result, *extraPhase);
     }
     return result;
   }
@@ -1023,11 +1024,11 @@ private:
     assert(uParameters.size() >= 2);
     const auto phiIndex = uParameters.size() == 2 ? 0U : 1U;
     const auto lambdaIndex = uParameters.size() == 2 ? 1U : 2U;
-    auto sum = arith::AddFOp::create(opBuilder, loc, uParameters[phiIndex],
-                                     uParameters[lambdaIndex]);
+    auto sum = opBuilder.createOrFold<arith::AddFOp>(loc, uParameters[phiIndex],
+                                                     uParameters[lambdaIndex]);
     auto negativeHalf = arith::ConstantFloatOp::create(
         opBuilder, loc, opBuilder.getF64Type(), APFloat(-0.5));
-    return arith::MulFOp::create(opBuilder, loc, sum, negativeHalf);
+    return opBuilder.createOrFold<arith::MulFOp>(loc, sum, negativeHalf);
   }
 
   void emitGateDefinition(const frontend::GateDefinition& gate) {
@@ -1046,7 +1047,17 @@ private:
 
     builder.setLoc(getLocation(gate.location));
     func::FuncOp function;
-    if (!statementsAreUnitary(gate.body)) {
+    if (gate.opaque) {
+      OpBuilder::InsertionGuard guard(builder);
+      auto moduleOp = builder.getInsertionBlock()
+                          ->getParentOp()
+                          ->getParentOfType<ModuleOp>();
+      builder.setInsertionPointToStart(moduleOp.getBody());
+      function =
+          func::FuncOp::create(builder, builder.getLoc(), gate.name,
+                               builder.getFunctionType(argumentTypes, {}));
+      function.setPrivate();
+    } else if (!statementsAreUnitary(gate.body)) {
       function = builder.createFunction(gate.name, argumentTypes,
                                         [&](ValueRange arguments) {
                                           emitBody(arguments);
@@ -1056,25 +1067,16 @@ private:
       function =
           builder.createUnitaryFunction(gate.name, argumentTypes, emitBody);
     }
-    customGateFunctions_.try_emplace(&gate, function);
+    customGates.push_back(
+        {function, statementsRequireStructuredControlFlow(gate.body)});
   }
 
   LogicalResult emitResolvedGate(OpBuilder& opBuilder,
                                  const frontend::GateApplication& application,
                                  const Location loc, ValueRange parameters,
                                  ValueRange qubits) {
-    if (const auto* custom = findCustomGate(application.callee)) {
-      if (parameters.size() != custom->parameterCount ||
-          qubits.size() != custom->qubitCount) {
-        emitError(loc)
-            << "OpenQASM QC emission error: custom-gate operands do not match "
-               "its verified declaration";
-        return failure();
-      }
-      auto function = customGateFunctions_.lookup(custom);
-      if (function == nullptr) {
-        return failure();
-      }
+    if (const auto* id = std::get_if<frontend::GateId>(&application.callee)) {
+      auto function = customGates[*id].function;
       SmallVector<Value> operands(parameters);
       llvm::append_range(operands, qubits);
       OpBuilder::InsertionGuard guard(builder);
@@ -1084,17 +1086,11 @@ private:
       return success();
     }
 
-    const GateCatalogEntry* catalog =
-        openqasm::frontend::lookupGate(application.callee);
-    if (catalog == nullptr || qubits.size() < catalog->targetCount) {
+    const auto* catalog = std::get<const GateCatalogEntry*>(application.callee);
+    if (qubits.size() != catalog->qubitCount()) {
       return failure();
     }
-    const size_t controls = catalog->variadicControls
-                                ? qubits.size() - catalog->targetCount
-                                : catalog->controlCount;
-    if (qubits.size() < controls + catalog->targetCount) {
-      return failure();
-    }
+    const size_t controls = catalog->controlCount;
     auto controlValues = qubits.take_front(controls);
     auto targets = qubits.drop_front(controls);
     if (catalog->gate == qc::StandardGate::CU) {
@@ -1115,10 +1111,23 @@ private:
 
     const auto emitCatalogLowering = [&](ValueRange primitiveQubits) {
       const auto emitBody = [&](ValueRange bodyQubits) {
+        // Native pulses share the compiler's fixed-angle R definition.
+        if (const auto alias = nativeRAlias(
+                qc::getStandardGateDescriptor(catalog->gate).operationSymbol)) {
+          const auto constant = [&](double value) -> Value {
+            return arith::ConstantFloatOp::create(
+                opBuilder, loc, opBuilder.getF64Type(), APFloat(value));
+          };
+          if (alias->globalPhase != 0.) {
+            qc::GPhaseOp::create(opBuilder, loc, constant(alias->globalPhase));
+          }
+          return qc::emitStandardGate(
+              opBuilder, loc, qc::StandardGate::R,
+              {constant(alias->angle), parameters.front()}, bodyQubits);
+        }
         if (catalog->gate == qc::StandardGate::BuiltinU ||
             catalog->gate == qc::StandardGate::U2 ||
-            (catalog->gate == qc::StandardGate::U3 &&
-             application.callee != "u")) {
+            (catalog->gate == qc::StandardGate::U3 && catalog->name != "u")) {
           Value phase;
           if (catalog->gate == qc::StandardGate::BuiltinU &&
               !program.openQASM2) {
@@ -1212,9 +1221,9 @@ private:
         return;
       }
     }
-    if (const auto* gate = findCustomGate(application.callee);
-        gate != nullptr && !application.modifiers.empty() &&
-        gateRequiresStructuredControlFlow(*gate)) {
+    if (const auto* id = std::get_if<frontend::GateId>(&application.callee);
+        id != nullptr && !application.modifiers.empty() &&
+        customGates[*id].hasStructuredControlFlow) {
       emissionFailed = true;
       emitError(loc)
           << "OpenQASM QC emission error: modifiers on custom gates with "
@@ -1332,8 +1341,12 @@ private:
     }
     if (failed(result)) {
       emissionFailed = true;
-      emitError(loc) << "OpenQASM QC emission error: gate '"
-                     << application.callee
+      const auto* id = std::get_if<frontend::GateId>(&application.callee);
+      const auto name =
+          id != nullptr
+              ? StringRef(program.gates[*id].name)
+              : std::get<const GateCatalogEntry*>(application.callee)->name;
+      emitError(loc) << "OpenQASM QC emission error: gate '" << name
                      << "' cannot be translated to the QC dialect";
     }
   }
@@ -1376,11 +1389,11 @@ private:
         target == frontend::ScalarType::Angle) {
       if (source == frontend::ScalarType::Bool ||
           source == frontend::ScalarType::Uint) {
-        return arith::UIToFPOp::create(opBuilder, loc, opBuilder.getF64Type(),
-                                       value);
+        return opBuilder.createOrFold<arith::UIToFPOp>(
+            loc, opBuilder.getF64Type(), value);
       }
-      return arith::SIToFPOp::create(opBuilder, loc, opBuilder.getF64Type(),
-                                     value);
+      return opBuilder.createOrFold<arith::SIToFPOp>(
+          loc, opBuilder.getF64Type(), value);
     }
     if (source == frontend::ScalarType::Bool) {
       return arith::ExtUIOp::create(opBuilder, loc, opBuilder.getI64Type(),
@@ -1716,6 +1729,23 @@ private:
               }
               builder.reset(resolveQubit(qubit, gateQubits, indices.front()));
             }
+          } else if constexpr (std::is_same_v<T, frontend::DelayStatement>) {
+            const auto indices = emitQubitIndices({data.qubit});
+            if (emissionBudget.isExhausted()) {
+              return;
+            }
+            Attribute duration;
+            if (const auto* ticks = std::get_if<uint64_t>(&data.duration)) {
+              duration = builder.getIntegerAttr(
+                  builder.getIntegerType(64, false), APInt(64, *ticks));
+            } else {
+              duration =
+                  builder.getF64FloatAttr(std::get<double>(data.duration));
+            }
+            qc::DelayOp::create(
+                builder, loc,
+                resolveQubit(data.qubit, gateQubits, indices.front()), duration,
+                builder.getStringAttr(data.unit));
           } else if constexpr (std::is_same_v<T, frontend::BarrierStatement>) {
             const auto indices = emitQubitIndices(data.qubits);
             if (emissionBudget.isExhausted()) {

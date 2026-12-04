@@ -77,9 +77,9 @@ own diff before the next layer is created.
 
 - Break the unreleased MQT-specific QIR ABI instead of retaining source or
   binary compatibility. Rationale: compatibility shims would preserve ambiguous
-  symbols, incorrect parameter order, and divergent compiler/runtime tables. The
-  user explicitly prioritized compliance and broad ecosystem compatibility over
-  compatibility with unreleased code.
+  symbols, incorrect parameter order, and divergent compiler/runtime tables. QIR
+  specification compliance and ecosystem interoperability take precedence over
+  compatibility with unreleased APIs.
 
 - Treat qir-spec as the authority for QIR 2.1 profiles and runtime functions,
   and use qir-runner only as a reference for generic controlled specializations.
@@ -131,9 +131,9 @@ job service is configured; no implementation was weakened for them.
 ## Code and ownership
 
 The compiler path starts in `mlir/lib/Conversion/QCToQIR/`. Common preparation
-and gate conversion live in `QIRCommon/QIRCommon.cpp`; profile-specific resource
-and control-flow lowering live in `QIRBase/QCToQIRBase.cpp` and
-`QIRAdaptive/QCToQIRAdaptive.cpp`. Function names and output helpers are in
+and gate conversion live in `QIRCommon.cpp`; the `qc-to-qir` pass and its
+profile-specific resource and control-flow lowering live in `QCToQIR.cpp`.
+Function names and output helpers are in
 `mlir/include/mlir/Dialect/QIR/Utils/QIRUtils.h` and
 `mlir/lib/Dialect/QIR/Utils/QIRUtils.cpp`. The public builder in
 `mlir/include/mlir/Dialect/QIR/Builder/QIRProgramBuilder.h` must use the same

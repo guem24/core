@@ -17,6 +17,7 @@ target_link_libraries(
     MLIRQCODialect
     MLIRParser
     MLIRSupport
+    MLIRMQTTransforms
     MLIRQCOTransforms
     MLIRTransforms
     MLIRPass)

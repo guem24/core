@@ -11,6 +11,7 @@
 /// @file test_qassert_optimization.cpp
 /// Unit tests for QAssert operations in QCO optimization passes.
 
+#include "mqt/Dialect/MQT/Transforms/Passes.h"
 #include "mqt/Dialect/QAssert/IR/QAssertDialect.h"
 #include "mqt/Dialect/QAssert/IR/QAssertOps.h"
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
@@ -65,9 +66,11 @@ protected:
     return pm.run(moduleOp);
   }
 
-  /// Runs canonicalize, then remove-dead-gates, on @p moduleOp.
+  /// Runs simplify-quantum, canonicalize, then remove-dead-gates, on
+  /// @p moduleOp. simplify-quantum cancels adjacent inverse gates.
   [[nodiscard]] LogicalResult runCleanup(ModuleOp moduleOp) const {
     PassManager pm(context.get());
+    pm.addPass(mqt::createSimplifyQuantum());
     pm.addPass(createCanonicalizerPass());
     pm.addPass(qco::createRemoveDeadGates());
     return pm.run(moduleOp);
@@ -128,7 +131,7 @@ protected:
   }
 };
 
-TEST_P(QAssertSingleAssertionTest, CanonicalizeKeepsAssertion) {
+TEST_P(QAssertSingleAssertionTest, SimplifyQuantumKeepsAssertion) {
   auto moduleOp = parse(withAssertion(R"mlir(
     module {
       func.func @main() {
@@ -145,7 +148,7 @@ TEST_P(QAssertSingleAssertionTest, CanonicalizeKeepsAssertion) {
   )mlir"));
   ASSERT_TRUE(moduleOp);
 
-  ASSERT_TRUE(runPass(*moduleOp, createCanonicalizerPass()).succeeded());
+  ASSERT_TRUE(runPass(*moduleOp, mqt::createSimplifyQuantum()).succeeded());
 
   EXPECT_EQ(count<qco::HOp>(*moduleOp), 0);
   EXPECT_EQ(assertions(*moduleOp).size(), 1);
@@ -342,11 +345,12 @@ TEST_F(QAssertOptimizationTest, ReorderedOperandsKeepWires) {
 
 TEST_F(QAssertOptimizationTest, InterleavedAssertionsBlockGateCancellation) {
   // h, cx, cx, h is the identity, so without the assertions the cleanup
-  // removes every gate. Each assertion observes the state between two gates of
-  // a pair, so the pairs must not cancel. Only the final y is unobserved.
+  // cancels both pairs. Each assertion observes the state between two gates of
+  // a pair, so the pairs must not cancel. The measurement keeps the gates from
+  // being removed as dead.
   auto moduleOp = parse(R"mlir(
     module {
-      func.func @main() {
+      func.func @main() -> i1 {
         %a0 = qco.alloc : !qco.qubit
         %b0 = qco.alloc : !qco.qubit
         %a1 = qco.h %a0 : !qco.qubit
@@ -363,9 +367,10 @@ TEST_F(QAssertOptimizationTest, InterleavedAssertionsBlockGateCancellation) {
         %a6 = qco.h %a5 : !qco.qubit
         %a7, %b4 = qassert.span ["00"] %a6, %b3 : !qco.qubit, !qco.qubit
         %a8 = qco.y %a7 : !qco.qubit
-        qco.sink %a8 : !qco.qubit
+        %a9, %bit = qco.measure %a8 : !qco.qubit
+        qco.sink %a9 : !qco.qubit
         qco.sink %b4 : !qco.qubit
-        return
+        return %bit : i1
       }
     }
   )mlir");
@@ -373,7 +378,7 @@ TEST_F(QAssertOptimizationTest, InterleavedAssertionsBlockGateCancellation) {
 
   ASSERT_TRUE(runCleanup(*moduleOp).succeeded());
 
-  EXPECT_EQ(count<qco::YOp>(*moduleOp), 0);
+  EXPECT_EQ(count<qco::YOp>(*moduleOp), 1);
   EXPECT_EQ(count<qco::HOp>(*moduleOp), 2);
   EXPECT_EQ(count<qco::CtrlOp>(*moduleOp), 2);
   auto sups = collect<qassert::SupOp>(*moduleOp);
@@ -389,6 +394,41 @@ TEST_F(QAssertOptimizationTest, InterleavedAssertionsBlockGateCancellation) {
   EXPECT_TRUE(ents[0].getQubitsIn()[1].getDefiningOp<qco::CtrlOp>());
   EXPECT_TRUE(spans[0].getQubitsIn()[0].getDefiningOp<qco::HOp>());
   EXPECT_TRUE(spans[0].getQubitsIn()[1].getDefiningOp<qco::CtrlOp>());
+}
+
+TEST_F(QAssertOptimizationTest, CleanupCancelsPairsWithoutAssertions) {
+  // Control for InterleavedAssertionsBlockGateCancellation: without the
+  // assertions, the cleanup cancels both pairs. The measured y stays.
+  auto moduleOp = parse(R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %a0 = qco.alloc : !qco.qubit
+        %b0 = qco.alloc : !qco.qubit
+        %a1 = qco.h %a0 : !qco.qubit
+        %a3, %b1 = qco.ctrl(%a1) targets (%t0 = %b0) {
+          %t1 = qco.x %t0 : !qco.qubit
+          qco.yield %t1 : !qco.qubit
+        } : ({!qco.qubit}, {!qco.qubit})
+        %a5, %b3 = qco.ctrl(%a3) targets (%u0 = %b1) {
+          %u1 = qco.x %u0 : !qco.qubit
+          qco.yield %u1 : !qco.qubit
+        } : ({!qco.qubit}, {!qco.qubit})
+        %a6 = qco.h %a5 : !qco.qubit
+        %a8 = qco.y %a6 : !qco.qubit
+        %a9, %bit = qco.measure %a8 : !qco.qubit
+        qco.sink %a9 : !qco.qubit
+        qco.sink %b3 : !qco.qubit
+        return %bit : i1
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(moduleOp);
+
+  ASSERT_TRUE(runCleanup(*moduleOp).succeeded());
+
+  EXPECT_EQ(count<qco::HOp>(*moduleOp), 0);
+  EXPECT_EQ(count<qco::CtrlOp>(*moduleOp), 0);
+  EXPECT_EQ(count<qco::YOp>(*moduleOp), 1);
 }
 
 } // namespace

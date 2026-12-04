@@ -28,6 +28,7 @@
 #include "dd/Edge.hpp"
 #include "dd/Node.hpp"
 #include "dd/Package.hpp"
+#include "dd/Pauli.hpp"
 #include "mqt/Compiler/CompilationOptions.h"
 #include "mqt/Compiler/Programs.h"
 #include "mqt/Compiler/QDMIAdapter.h"
@@ -36,10 +37,18 @@
 #include "mqt/Dialect/MQT/IR/MQTAttributes.h"
 #include "mqt/Dialect/MQT/IR/MQTDialect.h"
 #include "mqt/Dialect/QCO/Utils/DDFunctionality.h"
+#include "mqt/Dialect/QIR/QIRDefinitions.h"
 #include "mqt/bench/Generate.h"
+#include "qdmi/Parameters.hpp"
 #include "qdmi/QDMI.hpp"
 
+#include "Array.hpp"
+#include "NativeCommands.h"
+#include "QDMIRuntime.h"
+#include "Result.hpp"
+#include "Target/PennyLane/PennyLane.h"
 #include "Target/Qiskit/Qiskit.h"
+#include "Target/Qiskit/QiskitVersion.h"
 
 #include "capnp/common.h"
 #include "capnp/message.h"
@@ -62,18 +71,26 @@
 #include "mlir/IR/MLIRContext.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/LogicalResult.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -95,25 +112,10 @@ namespace mqt {
 namespace nb = nanobind;
 using namespace nb::literals;
 
-#ifdef __APPLE__
-/// Translate standard exceptions that nanobind's split-mode backend can miss
-/// on Darwin.
-static void translateRuntimeError(const std::exception_ptr& error,
-                                  void* /*unused*/) {
-  try {
-    std::rethrow_exception(error);
-  } catch (const std::range_error& exception) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): nanobind's error API.
-    nb::chain_error(nb::handle(PyExc_ValueError), "%s", exception.what());
-  } catch (const std::overflow_error& exception) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): nanobind's error API.
-    nb::chain_error(nb::handle(PyExc_OverflowError), "%s", exception.what());
-  } catch (const std::runtime_error& exception) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): nanobind's error API.
-    nb::chain_error(nb::handle(PyExc_RuntimeError), "%s", exception.what());
-  }
-}
-#endif
+using bindings::bindResult;
+using bindings::PythonCustomJobParameter;
+using bindings::toCustomJobParameter;
+using bindings::unwrap;
 
 using DenseVector = nb::ndarray<nb::numpy, std::complex<dd::fp>, nb::ndim<1>,
                                 nb::c_contig, nb::device::cpu>;
@@ -122,58 +124,15 @@ using DenseMatrix = nb::ndarray<nb::numpy, std::complex<dd::fp>, nb::ndim<2>,
 using JeffSegment = nb::ndarray<nb::memview, const uint8_t, nb::ndim<1>,
                                 nb::c_contig, nb::device::cpu>;
 
-using PythonCustomJobParameter =
-    std::variant<std::string, bool, int, double, nb::bytes>;
-
-[[nodiscard]] static std::optional<qdmi::CustomJobParameter>
-toCustomJobParameter(const std::optional<PythonCustomJobParameter>& parameter) {
-  if (!parameter) {
-    return std::nullopt;
-  }
-  return std::visit(
-      [](const auto& value) -> qdmi::CustomJobParameter {
-        if constexpr (std::is_same_v<std::decay_t<decltype(value)>,
-                                     nb::bytes>) {
-          return std::as_bytes(std::span(value.c_str(), value.size()));
-        } else {
-          return value;
-        }
-      },
-      *parameter);
-}
-
-template <class T>
-[[nodiscard]] static T takeResult(mlir::FailureOr<T>&& result) {
-  if (mlir::failed(result)) {
-    throw std::runtime_error(
-        "Compiler action failed; see diagnostics for details.");
-  }
-  return *std::move(result);
-}
-
-template <class T> [[nodiscard]] static T takeResult(llvm::Expected<T> result) {
-  if (!result) {
-    const auto message = llvm::toString(result.takeError());
-    throw nb::value_error(message.c_str());
-  }
-  return std::move(*result);
-}
-
 template <class T>
 static void constructFromExpected(T& self, llvm::Expected<T>&& result) {
-  std::construct_at(&self, takeResult(std::move(result)));
-}
-
-static void requireSuccess(const mlir::LogicalResult result) {
-  if (mlir::failed(result)) {
-    throw std::runtime_error(
-        "Compiler action failed; see diagnostics for details.");
-  }
+  std::construct_at(&self, unwrap(std::move(result)));
 }
 
 static void requireValid(const mlir::Program& program) {
   if (!program.isValid()) {
-    throw std::runtime_error(
+    throw nb::builtin_exception(
+        nb::exception_type::runtime_error,
         "This compiler program has already been consumed.");
   }
 }
@@ -194,16 +153,46 @@ toPythonList(llvm::ArrayRef<T> values) {
   return result.commit();
 }
 
-namespace {
-template <auto Function> struct FallibleFunctionAdapter;
-
-template <class T, class... Args, mlir::FailureOr<T> (*Function)(Args...)>
-struct FallibleFunctionAdapter<Function> {
-  static T call(Args... args) {
-    return takeResult(Function(std::forward<Args>(args)...));
+/// Run @p fn under a diagnostic handler and raise the chosen Python exception,
+/// appending any emitted MLIR diagnostics to @p message.
+template <nb::exception_type Exception = nb::exception_type::value_error,
+          typename Fn>
+static auto withDiagnostics(mlir::MLIRContext* context, const char* message,
+                            Fn&& fn) {
+  std::string diagnostics;
+  const mlir::ScopedDiagnosticHandler handler(
+      context, [&](mlir::Diagnostic& diag) {
+        if (!diagnostics.empty()) {
+          diagnostics.push_back('\n');
+        }
+        llvm::raw_string_ostream os(diagnostics);
+        if (!llvm::isa<mlir::UnknownLoc>(diag.getLocation())) {
+          os << diag.getLocation() << ": ";
+        }
+        os << diag;
+        for (auto& note : diag.getNotes()) {
+          os << "\nnote: ";
+          if (!llvm::isa<mlir::UnknownLoc>(note.getLocation())) {
+            os << note.getLocation() << ": ";
+          }
+          os << note;
+        }
+        return mlir::success();
+      });
+  auto result = std::forward<Fn>(fn)();
+  if (mlir::failed(result)) {
+    std::string full = message;
+    if (!diagnostics.empty()) {
+      full.append(": ").append(diagnostics);
+    }
+    throw nb::builtin_exception(Exception, full.c_str());
   }
-};
+  if constexpr (!std::is_same_v<decltype(result), mlir::LogicalResult>) {
+    return std::move(*result);
+  }
+}
 
+namespace {
 template <auto Method> struct FallibleMemberAdapter;
 
 template <class Class, class... Args,
@@ -213,7 +202,9 @@ struct FallibleMemberAdapter<Method> {
     if constexpr (std::is_base_of_v<mlir::Program, Class>) {
       requireValid(self);
     }
-    requireSuccess((self.*Method)(std::forward<Args>(args)...));
+    withDiagnostics<nb::exception_type::runtime_error>(
+        self.context().get(), "Compiler action failed",
+        [&] { return (self.*Method)(std::forward<Args>(args)...); });
   }
 };
 
@@ -224,7 +215,9 @@ struct FallibleMemberAdapter<Method> {
     if constexpr (std::is_base_of_v<mlir::Program, Class>) {
       requireValid(self);
     }
-    requireSuccess((self.*Method)(std::forward<Args>(args)...));
+    withDiagnostics<nb::exception_type::runtime_error>(
+        self.context().get(), "Compiler action failed",
+        [&] { return (self.*Method)(std::forward<Args>(args)...); });
   }
 };
 } // namespace
@@ -246,38 +239,6 @@ entryFunc(const mlir::QCOProgram& program) {
   return std::mt19937_64(seed);
 }
 
-/// Run @p fn under a diagnostic handler and raise the chosen Python exception,
-/// appending any emitted MLIR diagnostics to @p message.
-template <nb::exception_type Exception = nb::exception_type::value_error,
-          typename Fn>
-static auto withDiagnostics(mlir::MLIRContext* context, const char* message,
-                            Fn&& fn) {
-  std::string diagnostics;
-  const mlir::ScopedDiagnosticHandler handler(
-      context, [&](mlir::Diagnostic& diag) {
-        if (!diagnostics.empty()) {
-          diagnostics.push_back('\n');
-        }
-        llvm::raw_string_ostream os(diagnostics);
-        if (!llvm::isa<mlir::UnknownLoc>(diag.getLocation())) {
-          os << diag.getLocation() << ": ";
-        }
-        os << diag;
-        return mlir::success();
-      });
-  auto result = std::forward<Fn>(fn)();
-  if (mlir::failed(result)) {
-    std::string full = message;
-    if (!diagnostics.empty()) {
-      full.append(": ").append(diagnostics);
-    }
-    throw nb::builtin_exception(Exception, full.c_str());
-  }
-  if constexpr (!std::is_same_v<decltype(result), mlir::LogicalResult>) {
-    return *std::move(result);
-  }
-}
-
 template <class T>
 static void registerParameterBinding(nb::class_<T, mlir::Program>& binding) {
   binding
@@ -291,8 +252,10 @@ static void registerParameterBinding(nb::class_<T, mlir::Program>& binding) {
           "order.")
       .def(
           "bind_parameters",
-          [](T& program, const nb::typed<nb::mapping, nb::str,
-                                         mlir::ParameterValue>& values) {
+          [](T& program,
+             const nb::typed<nb::mapping, nb::str, mlir::ParameterValue>&
+                 values,
+             bool copy) -> nb::typed<nb::object, T> {
             requireValid(program);
             nb::dict snapshot;
             try {
@@ -320,12 +283,18 @@ static void registerParameterBinding(nb::class_<T, mlir::Program>& binding) {
               }
               bindings.emplace(std::move(name), std::move(parameter));
             }
-            withDiagnostics(program.module().getContext(),
+            auto result = copy ? nb::cast(program.copy())
+                               : nb::cast(program, nb::rv_policy::reference);
+            auto& bound = nb::cast<T&>(result);
+            withDiagnostics(bound.module().getContext(),
                             "cannot bind parameters",
-                            [&] { return program.bindParameters(bindings); });
+                            [&] { return bound.bindParameters(bindings); });
+            return result;
           },
-          "values"_a,
-          R"pb(Bind named scalar and array parameters in place.
+          "values"_a, nb::kw_only(), "copy"_a = false,
+          R"pb(Bind named scalar and array parameters and return the bound program.
+
+Binding modifies this program unless ``copy=True`` requests an independent copy.
 
 Inputs must be f64 scalars or fixed-length, one-dimensional f64 arrays.
 Supply arrays as sequences or NumPy arrays with the expected length.
@@ -335,7 +304,7 @@ non-finite values, and references to the entry point raise ValueError
 without changing the program.
 
 Binding folds expressions using the bound values. Folding failures may
-leave the program modified. Call ``copy()`` first to preserve the input.)pb");
+leave the program modified. Use ``copy=True`` to preserve the input.)pb");
 }
 
 template <class T>
@@ -357,11 +326,12 @@ full operation counts.)pb")
             requireValid(program);
             return program.numGates();
           },
-          R"pb(Return the static gate count of the entry-point IR.
+          R"pb(Return MQT Core's static gate count of the entry-point IR.
 
 Unitary operations, measurements, and resets each count once. Barriers are
-excluded. Modifiers and calls count atomically. Gates in every control-flow
-region count once, regardless of runtime paths or loop iterations.)pb")
+excluded. Each modifier or call counts once without expanding its body. Gates
+in every control-flow region count once, regardless of runtime paths or loop
+iterations.)pb")
       .def(
           "num_single_qubit_gates",
           [](const T& program) {
@@ -407,33 +377,6 @@ visited once, without expanding calls. Region terminators
 such as ``scf.yield`` are excluded.)pb");
 }
 
-[[nodiscard]] static qdmi::Device openQDMIDevice(
-    const std::string& deviceId,
-    std::optional<std::filesystem::path> driverPath,
-    std::optional<std::string> token,
-    std::optional<std::filesystem::path> authFile,
-    std::optional<std::string> authUrl, std::optional<std::string> username,
-    std::optional<std::string> password, std::optional<std::string> projectId,
-    std::optional<std::string> custom1, std::optional<std::string> custom2,
-    std::optional<std::string> custom3, std::optional<std::string> custom4,
-    std::optional<std::string> custom5) {
-  return qdmi::Session::openDevice(deviceId,
-                                   {
-                                       .driverPath = std::move(driverPath),
-                                       .token = std::move(token),
-                                       .authFile = std::move(authFile),
-                                       .authUrl = std::move(authUrl),
-                                       .username = std::move(username),
-                                       .password = std::move(password),
-                                       .projectId = std::move(projectId),
-                                       .custom1 = std::move(custom1),
-                                       .custom2 = std::move(custom2),
-                                       .custom3 = std::move(custom3),
-                                       .custom4 = std::move(custom4),
-                                       .custom5 = std::move(custom5),
-                                   });
-}
-
 template <class ProgramType>
 [[nodiscard]] static ProgramType copiedOrConsumed(ProgramType& program,
                                                   const bool copy) {
@@ -470,7 +413,9 @@ enum class OutputFormat : uint8_t {
   QIRBase = static_cast<uint8_t>(mlir::ProgramFormat::QIRBase),
   QIRAdaptive = static_cast<uint8_t>(mlir::ProgramFormat::QIRAdaptive),
   IQMJSON = static_cast<uint8_t>(mlir::ProgramFormat::IQMJSON),
+  OpenQASM2 = static_cast<uint8_t>(mlir::ProgramFormat::OpenQASM2),
   Qiskit,
+  QPY,
 };
 struct ImportedProgram {
   mlir::CompilerInput program;
@@ -544,45 +489,60 @@ struct PythonInputAdapter<Function> {
 [[nodiscard]] static ImportedProgram
 programFromPath(const std::filesystem::path& path) {
   if (path.empty()) {
-    throw std::runtime_error("Input path must not be empty.");
+    throw nb::builtin_exception(nb::exception_type::runtime_error,
+                                "Input path must not be empty.");
   }
 
   std::error_code error;
   const auto exists = std::filesystem::exists(path, error);
   if (error) {
-    throw std::runtime_error("Failed to inspect path '" + path.string() +
-                             "': " + error.message());
+    throw nb::builtin_exception(
+        nb::exception_type::runtime_error,
+        llvm::formatv("Failed to inspect path '{0}': {1}", path.string(),
+                      error.message())
+            .str()
+            .c_str());
   }
   if (!exists) {
-    throw std::runtime_error("Input file '" + path.string() +
-                             "' does not exist.");
+    throw nb::builtin_exception(
+        nb::exception_type::runtime_error,
+        llvm::formatv("Input file '{0}' does not exist.", path.string())
+            .str()
+            .c_str());
   }
   if (!std::filesystem::is_regular_file(path, error) || error) {
-    throw std::runtime_error("Input path '" + path.string() +
-                             "' is not a file.");
+    throw nb::builtin_exception(
+        nb::exception_type::runtime_error,
+        llvm::formatv("Input path '{0}' is not a file.", path.string())
+            .str()
+            .c_str());
   }
 
   const auto extension = path.extension().string();
   if (extension == ".jeff") {
     return {
-        .program = takeResult(mlir::JeffProgram::fromFile(path)),
+        .program = unwrap(mlir::JeffProgram::fromFile(path)),
         .format = OutputFormat::Jeff,
     };
   }
   if (extension == ".mlir") {
     return {
-        .program = takeResult(mlir::QCProgram::fromMLIRFile(path)),
+        .program = unwrap(mlir::QCProgram::fromMLIRFile(path)),
         .format = OutputFormat::QC,
     };
   }
   if (extension == ".qasm") {
     return {
-        .program = takeResult(mlir::QCProgram::fromOpenQASMFile(path)),
+        .program = unwrap(mlir::QCProgram::fromOpenQASMFile(path)),
         .format = OutputFormat::OpenQASM3,
     };
   }
-  throw std::runtime_error("Input file '" + path.string() +
-                           "' has unsupported extension '" + extension + "'.");
+  throw nb::builtin_exception(
+      nb::exception_type::runtime_error,
+      llvm::formatv("Input file '{0}' has unsupported extension '{1}'.",
+                    path.string(), extension)
+          .str()
+          .c_str());
 }
 
 /// Construct a frontend program from a string containing source or path.
@@ -591,12 +551,12 @@ programFromString(const std::string_view input) {
   if (isSourceString(input)) {
     if (input.find("OPENQASM") != std::string_view::npos) {
       return {
-          .program = takeResult(mlir::QCProgram::fromOpenQASMString(input)),
+          .program = unwrap(mlir::QCProgram::fromOpenQASMString(input)),
           .format = OutputFormat::OpenQASM3,
       };
     }
     return {
-        .program = takeResult(mlir::QCProgram::fromMLIRString(input)),
+        .program = unwrap(mlir::QCProgram::fromMLIRString(input)),
         .format = OutputFormat::QC,
     };
   }
@@ -607,9 +567,9 @@ programFromString(const std::string_view input) {
 ///
 /// Consume typed MLIR programs unless @p copy requests an independent copy.
 /// Text, paths and external circuit objects remain borrowed.
-[[nodiscard]] static ImportedProgram programFromInput(PythonInputTypes& types,
-                                                      const nb::handle program,
-                                                      const bool copy) {
+[[nodiscard]] static ImportedProgram
+programFromInput(PythonInputTypes& types, const nb::handle program,
+                 const bool copy, const bool ignoreInputLayout = false) {
   if (nb::isinstance<nb::str>(program)) {
     const auto input = nb::cast<std::string_view>(program);
     const nb::gil_scoped_release release;
@@ -645,8 +605,7 @@ programFromString(const std::string_view input) {
     const auto& value = nb::cast<const mlir::OpenQASMProgram&>(program);
     const nb::gil_scoped_release release;
     return {
-        .program =
-            takeResult(mlir::QCProgram::fromOpenQASMString(value.source())),
+        .program = unwrap(mlir::QCProgram::fromOpenQASMString(value.source())),
         .format = OutputFormat::OpenQASM3,
     };
   }
@@ -654,13 +613,17 @@ programFromString(const std::string_view input) {
   if (const auto type = types.quantumCircuit();
       type && nb::isinstance(program, type)) {
     return {
-        .program = bindings::qiskit::importCircuit(program),
+        .program = bindings::qiskit::importCircuit(program, /*native=*/false,
+                                                   ignoreInputLayout),
         .format = OutputFormat::Qiskit,
     };
   }
-  throw std::runtime_error(
-      "Program type " + nb::cast<std::string>(program.type().attr("__name__")) +
-      " is not supported.");
+  throw nb::builtin_exception(
+      nb::exception_type::runtime_error,
+      llvm::formatv("Program type {0} is not supported.",
+                    nb::cast<std::string>(program.type().attr("__name__")))
+          .str()
+          .c_str());
 }
 
 /// Resolve an open device or registered ID.
@@ -671,7 +634,7 @@ programFromString(const std::string_view input) {
   if (nb::isinstance<nb::str>(target)) {
     const auto id = nb::cast<std::string>(target);
     const nb::gil_scoped_release release;
-    return qdmi::Session::openDevice(id);
+    return unwrap(qdmi::Session::openDevice(id));
   }
   throw nb::type_error("target must be a QDMI Device or registered device ID");
 }
@@ -680,103 +643,218 @@ programFromString(const std::string_view input) {
 [[nodiscard]] static mlir::PayloadSpecification
 payloadForOutput(OutputFormat output) {
   switch (output) {
+  case OutputFormat::OpenQASM2:
   case OutputFormat::OpenQASM3:
   case OutputFormat::IQMJSON:
   case OutputFormat::QIRBase:
   case OutputFormat::QIRAdaptive:
-    return takeResult(mlir::PayloadSpecification::forProgramFormat(
+    return unwrap(mlir::PayloadSpecification::forProgramFormat(
         static_cast<mlir::ProgramFormat>(output)));
   case OutputFormat::Qiskit:
     return bindings::qiskit::payloadSpecification();
+  case OutputFormat::QPY:
+    return unwrap(
+        mlir::payloadSpecificationForProgramFormat(QDMI_PROGRAM_FORMAT_QPY));
   default:
     // Intermediate representations have no execution transport constraints.
-    return takeResult(mlir::PayloadSpecification::create(
+    return unwrap(mlir::PayloadSpecification::create(
         {.id = "mqt", .version = "1.0", .profile = ""},
         {
             {.id = mlir::ProgramCapability::FORWARD_BRANCHING.str()},
             {.id = mlir::ProgramCapability::COUNTED_ITERATION.str()},
             {.id = mlir::ProgramCapability::CONDITIONAL_LOOP.str()},
             {.id = mlir::ProgramCapability::MULTIWAY_BRANCHING.str()},
+            {.id = mlir::ProgramCapability::CLASSICAL_ASSIGNMENT.str()},
         }));
   }
+}
+
+[[nodiscard]] static nb::object writeQPY(nb::handle circuit) {
+  auto buffer = nb::module_::import_("io").attr("BytesIO")();
+  nb::module_::import_("qiskit.qpy")
+      .attr("dump")(circuit, buffer, "version"_a = 17);
+  return buffer.attr("getvalue")();
+}
+
+/// Export using the target environment retained by native compilation.
+[[nodiscard]] static nb::object
+qpyCircuit(mlir::QCProgram program,
+           const mlir::TargetEnvironment* environment = nullptr) {
+  if (environment != nullptr) {
+    return bindings::qiskit::exportCircuit(std::move(program), *environment);
+  }
+  if (program.module()->hasAttr(mlir::mqt::TargetEnvAttr::name)) {
+    const mlir::TargetEnvironmentAnalysis attached(program.module());
+    if (!attached) {
+      throw nb::value_error(attached.error().str().c_str());
+    }
+    return bindings::qiskit::exportCircuit(std::move(program),
+                                           attached.environment());
+  }
+  return bindings::qiskit::exportCircuit(std::move(program), nullptr);
+}
+
+[[nodiscard]] static nb::object compiledResult(mlir::CompiledProgram compiled,
+                                               nb::handle program,
+                                               nb::handle target) {
+  auto result = nb::cast(std::move(compiled));
+  if (nb::hasattr(program, "cregs")) {
+    nb::list bits;
+    for (auto reg : program.attr("cregs")) {
+      for (auto bit : reg) {
+        bits.append(bit);
+      }
+    }
+    const auto partitioned =
+        nb::cast<bool>(bits.attr("__eq__")(program.attr("clbits")));
+    nb::dict header;
+    header["name"] = program.attr("name");
+    header["memory_slots"] = program.attr("num_clbits");
+    header["metadata"] =
+        nb::module_::import_("copy").attr("deepcopy")(program.attr("metadata"));
+    nb::list registers;
+    for (auto reg : program.attr("cregs")) {
+      nb::list item;
+      item.append(reg.attr("name"));
+      item.append(reg.attr("size"));
+      registers.append(item);
+    }
+    header["creg_sizes"] = registers;
+    result.attr("_qiskit_header") =
+        partitioned ? nb::object(header) : nb::none();
+  }
+  if (nb::isinstance<mlir::TargetEnvironment>(target)) {
+    result.attr("_environment") = target;
+  } else if (nb::hasattr(target, "_environment")) {
+    result.attr("_environment") = target.attr("_environment");
+  }
+  return result;
 }
 
 /// Compile one program with an already resolved target and output default.
 [[nodiscard]] static nb::object compileSingleProgram(
     PythonInputTypes& types, const nb::handle program, const nb::handle target,
     const std::optional<mlir::TargetEnvironment>& targetEnvironment,
+    std::optional<mlir::TargetEnvironment>& outputEnvironment,
     std::optional<OutputFormat> output, bool copy,
-    const std::string& qcoPipeline, const mlir::CompilationOptions& options) {
-  auto input = programFromInput(types, program, copy);
-  if (targetEnvironment && !output) {
+    const std::string& qcoPipeline, const mlir::CompilationOptions& options,
+    const bool ignoreInputLayout, const bool includeOutputLayout) {
+  const bool compiledOutput =
+      !output && targetEnvironment &&
+      targetEnvironment->target().hasDeviceConstraints();
+  if (ignoreInputLayout || !includeOutputLayout) {
+    const auto circuitType = types.quantumCircuit();
+    const bool qiskitInput =
+        circuitType && types.inputType(program).is(circuitType);
+    if (ignoreInputLayout && !qiskitInput) {
+      throw nb::value_error(
+          "ignore_input_layout=True requires a Qiskit circuit input");
+    }
+    const bool qiskitOutput =
+        output ? *output == OutputFormat::Qiskit || *output == OutputFormat::QPY
+               : !compiledOutput && qiskitInput;
+    if (!includeOutputLayout && !qiskitOutput) {
+      throw nb::value_error(
+          "include_output_layout=False requires Qiskit or explicit QPY output");
+    }
+  }
+  auto input = programFromInput(types, program, copy, ignoreInputLayout);
+  if (compiledOutput) {
     auto compiled = [&] {
       const nb::gil_scoped_release release;
-      return takeResult(mlir::CompiledProgram::compile(
+      return unwrap(mlir::CompiledProgram::compile(
           std::move(input.program), *targetEnvironment, options));
     }();
-    return nb::cast(std::move(compiled));
+    return compiledResult(std::move(compiled), program, target);
   }
 
   const auto selected = output.value_or(input.format);
-  std::optional<mlir::TargetEnvironment> environment;
-  if (!target.is_none()) {
+  if (!target.is_none() && !outputEnvironment) {
     auto payload = payloadForOutput(selected);
     if (targetEnvironment) {
-      payload = payload.restrictCapabilities(
-          targetEnvironment->payloadSpecification());
-      environment.emplace(targetEnvironment->target(), std::move(payload));
+      const auto& requested = targetEnvironment->payloadSpecification();
+      auto targetOutput = requested.compilerOutput();
+      if (selected == OutputFormat::QC ||
+          selected == OutputFormat::QCOOptimized ||
+          selected == OutputFormat::Jeff ||
+          (targetOutput && selected != OutputFormat::Qiskit &&
+           *targetOutput == static_cast<mlir::ProgramFormat>(selected))) {
+        if (!targetOutput) {
+          llvm::consumeError(targetOutput.takeError());
+        }
+        payload = requested;
+      } else {
+        llvm::consumeError(targetOutput.takeError());
+        payload = payload.restrictCapabilities(requested);
+      }
+      outputEnvironment.emplace(targetEnvironment->target(),
+                                std::move(payload));
     } else {
-      environment.emplace(nb::cast<const mlir::CompilerTarget&>(target),
-                          std::move(payload));
+      outputEnvironment.emplace(nb::cast<const mlir::CompilerTarget&>(target),
+                                std::move(payload));
     }
   }
-  if (selected == OutputFormat::Qiskit) {
+  // Device compilation composes input layouts; other pipelines clear them.
+  const bool qiskitOutput =
+      selected == OutputFormat::Qiskit || selected == OutputFormat::QPY;
+  if (qiskitOutput && !outputEnvironment) {
     std::visit(
         [](const auto& value) {
           if constexpr (std::is_base_of_v<
                             mlir::Program,
                             std::remove_cvref_t<decltype(value)>>) {
             if (value.module()->hasAttr("mqt.layout")) {
-              throw std::runtime_error(
-                  "Qiskit output requires input without layout metadata; use "
+              throw nb::builtin_exception(
+                  nb::exception_type::runtime_error,
+                  "Qiskit and QPY output require input without layout "
+                  "metadata; use "
                   "to_qiskit() for a layout-preserving conversion");
             }
           }
         },
         input.program);
   }
-  const auto nativeOutput = selected == OutputFormat::Qiskit
+  const auto nativeOutput = qiskitOutput
                                 ? mlir::ProgramFormat::QC
                                 : static_cast<mlir::ProgramFormat>(selected);
-  const auto context = std::visit(
-      [](const auto& value) -> std::shared_ptr<mlir::MLIRContext> {
-        if constexpr (std::is_base_of_v<mlir::Program,
-                                        std::remove_cvref_t<decltype(value)>>) {
-          return value.context();
-        } else {
-          return nullptr;
-        }
-      },
-      input.program);
-  assert(context && "Python compiler inputs must be imported to MLIR");
   auto compiled = [&] {
     const nb::gil_scoped_release release;
-    return withDiagnostics<nb::exception_type::runtime_error>(
-        context.get(), "Compilation failed", [&] {
-          return environment
-                     ? mlir::runDefaultPipeline(std::move(input.program),
-                                                nativeOutput, *environment,
-                                                options)
-                     : mlir::runDefaultPipeline(std::move(input.program),
-                                                nativeOutput, qcoPipeline,
-                                                options);
-        });
+    auto result =
+        outputEnvironment
+            ? mlir::runDefaultPipeline(std::move(input.program), nativeOutput,
+                                       *outputEnvironment, options)
+            : mlir::runDefaultPipeline(std::move(input.program), nativeOutput,
+                                       qcoPipeline, options);
+    if (!result) {
+      throw nb::builtin_exception(nb::exception_type::runtime_error,
+                                  llvm::toString(result.takeError()).c_str());
+    }
+    return std::move(*result);
   }();
-  if (selected == OutputFormat::Qiskit) {
+  if (qiskitOutput) {
     auto qc = std::move(std::get<mlir::QCProgram>(compiled));
-    return environment
-               ? bindings::qiskit::exportCircuit(std::move(qc), *environment)
-               : bindings::qiskit::exportCircuit(std::move(qc));
+    if (!includeOutputLayout) {
+      qc.module()->removeAttr("mqt.layout");
+    }
+    auto result = [&] {
+      if (selected == OutputFormat::QPY) {
+        return qpyCircuit(std::move(qc),
+                          outputEnvironment ? &*outputEnvironment : nullptr);
+      }
+      return outputEnvironment
+                 ? bindings::qiskit::exportCircuit(std::move(qc),
+                                                   *outputEnvironment)
+                 : bindings::qiskit::exportCircuit(std::move(qc), nullptr);
+    }();
+    if (input.format == OutputFormat::Qiskit) {
+      result.attr("name") = program.attr("name");
+      result.attr("metadata") = nb::module_::import_("copy").attr("deepcopy")(
+          program.attr("metadata"));
+    }
+    if (selected == OutputFormat::QPY) {
+      return writeQPY(result);
+    }
+    return result;
   }
   return nb::cast(std::move(compiled));
 }
@@ -785,7 +863,10 @@ payloadForOutput(OutputFormat output) {
 [[nodiscard]] static nb::object compilePythonProgram(
     PythonInputTypes& types, const nb::handle program, const nb::handle target,
     std::optional<OutputFormat> output, bool copy,
-    const std::string& qcoPipeline, const mlir::CompilationOptions& options) {
+    const std::string& qcoPipeline,
+    const std::optional<mlir::CompilationOptions>& suppliedOptions,
+    const bool ignoreInputLayout, const bool includeOutputLayout) {
+  const auto options = suppliedOptions.value_or(mlir::CompilationOptions{});
   if (!target.is_none() && qcoPipeline != "mqt-qco-default") {
     throw nb::value_error(
         "A custom QCO pipeline cannot be combined with a target");
@@ -796,6 +877,11 @@ payloadForOutput(OutputFormat output) {
         "QC_IMPORT and raw QCO output stop before target compilation");
   }
 
+  const bool compilerTarget = nb::isinstance<mlir::CompilerTarget>(target);
+  const bool environmentTarget =
+      nb::isinstance<mlir::TargetEnvironment>(target);
+  const bool deviceTarget =
+      nb::isinstance<qdmi::Device>(target) || nb::isinstance<nb::str>(target);
   std::optional<nb::tuple> programs;
   const bool builtinSequence =
       program.type().is(types.list) || program.type().is(types.tuple);
@@ -809,53 +895,87 @@ payloadForOutput(OutputFormat output) {
       (builtinSequence || nb::isinstance(program, types.sequence))) {
     if (builtinSequence || !types.inputType(program)) {
       programs.emplace(program);
-      if (programs->empty()) {
-        return nb::list();
-      }
-      const nb::handle first = (*programs)[0];
-      const auto type = types.inputType(first);
-      for (size_t i = 0; i < programs->size(); ++i) {
-        const nb::handle item = (*programs)[i];
-        if (!type || (!item.type().is(first.type()) &&
-                      !types.inputType(item).is(type))) {
-          throw nb::type_error(("Program sequences must contain one supported "
-                                "input kind; invalid "
-                                "element at index " +
-                                std::to_string(i))
-                                   .c_str());
+      if (!programs->empty()) {
+        const nb::handle first = (*programs)[0];
+        const auto type = types.inputType(first);
+        for (size_t i = 0; i < programs->size(); ++i) {
+          const nb::handle item = (*programs)[i];
+          if (!type || (!item.type().is(first.type()) &&
+                        !types.inputType(item).is(type))) {
+            throw nb::type_error(
+                llvm::formatv("Program sequences must contain one supported "
+                              "input kind; invalid element at index {0}",
+                              i)
+                    .str()
+                    .c_str());
+          }
         }
       }
     }
   }
 
-  std::optional<mlir::TargetEnvironment> environment;
-  const bool compilerTarget = nb::isinstance<mlir::CompilerTarget>(target);
-  const bool deviceTarget =
-      nb::isinstance<qdmi::Device>(target) || nb::isinstance<nb::str>(target);
+  if (programs && options.traceFile) {
+    throw nb::value_error(
+        "trace_file requires a scalar program input; compile each program "
+        "separately with its own trace file");
+  }
+
+  std::optional<mlir::TargetEnvironment> targetEnvironment;
   if (deviceTarget) {
     const auto device = resolveDevice(target);
     const nb::gil_scoped_release release;
-    environment = takeResult(mlir::targetEnvironmentFromDevice(device));
+    targetEnvironment = unwrap(mlir::targetEnvironmentFromDevice(device));
+  } else if (environmentTarget) {
+    targetEnvironment = nb::cast<const mlir::TargetEnvironment&>(target);
+  } else if (!target.is_none() && nb::hasattr(target, "_environment") &&
+             nb::isinstance<mlir::TargetEnvironment>(
+                 target.attr("_environment"))) {
+    targetEnvironment =
+        nb::cast<const mlir::TargetEnvironment&>(target.attr("_environment"));
   } else if (!target.is_none() && !compilerTarget) {
-    environment.emplace(
-        bindings::qiskit::importTarget(target, nb::none(), std::nullopt),
-        bindings::qiskit::payloadSpecification(target));
+    targetEnvironment.emplace(
+        bindings::qiskit::importTargetEnvironment(target, std::nullopt, false));
+  }
+  if (targetEnvironment &&
+      targetEnvironment->payloadSpecification().format().id == "qiskit") {
     output = output.value_or(OutputFormat::Qiskit);
   }
 
+  std::optional<mlir::TargetEnvironment> outputEnvironment;
   if (!programs) {
-    return compileSingleProgram(types, program, target, environment, output,
-                                copy, qcoPipeline, options);
+    return compileSingleProgram(
+        types, program, target, targetEnvironment, outputEnvironment, output,
+        copy, qcoPipeline, options, ignoreInputLayout, includeOutputLayout);
   }
   nb::list_builder results(programs->size());
   for (const auto item : *programs) {
-    results.put(compileSingleProgram(types, item, target, environment, output,
-                                     copy, qcoPipeline, options));
+    results.put(compileSingleProgram(
+        types, item, target, targetEnvironment, outputEnvironment, output, copy,
+        qcoPipeline, options, ignoreInputLayout, includeOutputLayout));
   }
   return results.commit();
 }
 
-/// Compile or submit through the shared C++ QDMI adapter.
+[[nodiscard]] static nb::object serializeProgram(const nb::handle program,
+                                                 const nb::handle target) {
+  auto native = nb::isinstance<mlir::QCProgram>(program)
+                    ? nb::cast<const mlir::QCProgram&>(program).copy()
+                    : bindings::qiskit::importCircuit(program, true);
+  auto compiled = [&] {
+    if (nb::isinstance<mlir::TargetEnvironment>(target)) {
+      const auto& environment =
+          nb::cast<const mlir::TargetEnvironment&>(target);
+      const nb::gil_scoped_release release;
+      return unwrap(
+          mlir::CompiledProgram::serialize(std::move(native), environment));
+    }
+    const auto device = resolveDevice(target);
+    const nb::gil_scoped_release release;
+    return unwrap(mlir::CompiledProgram::serialize(std::move(native), device));
+  }();
+  return compiledResult(std::move(compiled), program, target);
+}
+
 [[nodiscard]] static qdmi::Job
 submitProgram(PythonInputTypes& types, const nb::handle program,
               const nb::handle target, int64_t numShots,
@@ -865,7 +985,7 @@ submitProgram(PythonInputTypes& types, const nb::handle program,
               const std::optional<PythonCustomJobParameter>& custom3,
               const std::optional<PythonCustomJobParameter>& custom4,
               const std::optional<PythonCustomJobParameter>& custom5,
-              std::optional<mlir::CompilationOptions> options) {
+              const std::optional<mlir::CompilationOptions>& options) {
   if (numShots < 0) {
     throw nb::value_error("num_shots must be nonnegative");
   }
@@ -886,13 +1006,13 @@ submitProgram(PythonInputTypes& types, const nb::handle program,
           "program_format conflicts with the compiled payload");
     }
     const nb::gil_scoped_release release;
-    return takeResult(mlir::submitProgram(device, compiled, numShots, params[0],
-                                          params[1], params[2], params[3],
-                                          params[4]));
+    return unwrap(mlir::submitProgram(device, compiled, numShots, params[0],
+                                      params[1], params[2], params[3],
+                                      params[4]));
   }
   auto input = programFromInput(types, program, true).program;
   const nb::gil_scoped_release release;
-  return takeResult(
+  return unwrap(
       mlir::submitProgram(device, std::move(input), numShots, programFormat,
                           params[0], params[1], params[2], params[3], params[4],
                           options.value_or(mlir::CompilationOptions{})));
@@ -909,7 +1029,7 @@ template <class Function>
   auto compiled = [&] {
     auto input = programFromInput(types, program, true).program;
     const nb::gil_scoped_release release;
-    return takeResult(
+    return unwrap(
         mlir::runDefaultPipeline(std::move(input), mlir::ProgramFormat::QCO));
   }();
   return std::forward<Function>(function)(std::get<mlir::QCOProgram>(compiled));
@@ -946,6 +1066,25 @@ sampleQCO(const mlir::QCOProgram& program, size_t shots, uint64_t seed) {
                          [&] { return mlir::qco::sample(func, shots, seed); });
 }
 
+[[nodiscard]] static std::vector<dd::fp> expectationValuesQCO(
+    const mlir::QCOProgram& program,
+    const std::vector<std::map<std::string, dd::fp>>& observables) {
+  llvm::SmallVector<dd::PauliObservable> nativeObservables;
+  nativeObservables.reserve(observables.size());
+  for (const auto& observable : observables) {
+    auto& terms = nativeObservables.emplace_back();
+    terms.reserve(observable.size());
+    for (const auto& [paulis, coefficient] : observable) {
+      terms.push_back({.paulis = paulis, .coefficient = coefficient});
+    }
+  }
+  auto func = entryFunc(program);
+  const nb::gil_scoped_release release;
+  return withDiagnostics(
+      func.getContext(), "cannot evaluate expectations for this QCO program",
+      [&] { return mlir::qco::expectationValues(func, nativeObservables); });
+}
+
 [[nodiscard]] static DenseVector toDenseVector(const dd::VectorDD& state) {
   if (!state.isTerminal()) {
     const auto numQubits = static_cast<size_t>(state.p->v) + 1U;
@@ -956,14 +1095,7 @@ sampleQCO(const mlir::QCOProgram& program, size_t shots, uint64_t seed) {
           "dense statevector dimensions exceed addressable memory");
     }
   }
-  auto dataPtr = std::make_unique<dd::CVec>(dd::getVector(state));
-  auto* const data = dataPtr->data();
-  const auto size = dataPtr->size();
-  const nb::capsule owner(dataPtr.get(), [](void* ptr) noexcept {
-    delete static_cast<dd::CVec*>(ptr);
-  });
-  [[maybe_unused]] const auto* const releasedDataPtr = dataPtr.release();
-  return DenseVector(data, {size}, owner);
+  return bindings::ownedArray(unwrap(dd::getVector(state)));
 }
 
 [[nodiscard]] static DenseMatrix toDenseMatrix(const dd::MatrixDD& matrix,
@@ -979,12 +1111,12 @@ sampleQCO(const mlir::QCOProgram& program, size_t shots, uint64_t seed) {
   }
   auto dataPtr = std::make_unique<dd::CVec>(dim * dim);
   auto* const data = dataPtr->data();
-  dd::traverseMatrix(
+  unwrap(dd::traverseMatrix(
       matrix, std::complex<dd::fp>{1., 0.}, 0ULL, 0ULL,
       [data, dim](size_t i, size_t j, const std::complex<dd::fp>& value) {
         data[i * dim + j] = value;
       },
-      numQubits);
+      numQubits));
   const nb::capsule owner(dataPtr.get(), [](void* ptr) noexcept {
     delete static_cast<dd::CVec*>(ptr);
   });
@@ -995,20 +1127,138 @@ sampleQCO(const mlir::QCOProgram& program, size_t shots, uint64_t seed) {
 [[nodiscard]] static DenseMatrix
 buildDenseFunctionality(PythonInputTypes& types, const nb::handle program) {
   return withQCOProgram(types, program, [](const mlir::QCOProgram& qco) {
-    dd::Package ddPackage(0);
-    const auto matrix = buildQCOFunctionality(qco, ddPackage);
-    return toDenseMatrix(matrix, ddPackage.qubits());
+    auto ddPackage = unwrap(dd::Package::create(0));
+    const auto matrix = buildQCOFunctionality(qco, *ddPackage);
+    return toDenseMatrix(matrix, ddPackage->qubits());
   });
+}
+
+template <class Payload>
+[[nodiscard]] static qdmi::Job executeQIR(const Payload& payload,
+                                          QDMI_Program_Format format,
+                                          size_t shots, uint64_t seed) {
+  if (seed > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    throw nb::value_error(
+        "QIR seed must fit a nonnegative signed 32-bit integer");
+  }
+  const nb::gil_scoped_release release;
+  auto device = unwrap(qdmi::builtin_driver::openDevice("mqt.ddsim.default"));
+  std::optional<qdmi::CustomJobParameter> randomSeed;
+  if (seed != 0) {
+    randomSeed = static_cast<int>(seed);
+  }
+  auto job = unwrap(device.submitJob(payload, format, shots, randomSeed));
+  unwrap(job.wait());
+  if (unwrap(job.check()) != QDMI_JOB_STATUS_DONE) {
+    throw std::runtime_error(
+        "QIR execution failed; check the profile and supported operations");
+  }
+  return job;
+}
+
+/// Read routing metadata without JIT compilation or bitcode body
+/// materialization.
+[[nodiscard]] static std::optional<QDMI_Program_Format>
+qirFormat(llvm::StringRef payload, bool binary) {
+  const nb::gil_scoped_release release;
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::getLazyIRModule(
+      llvm::MemoryBuffer::getMemBuffer(payload, "<qir>", false), diagnostic,
+      context);
+  if (!module) {
+    if (!binary) {
+      return std::nullopt;
+    }
+    throw nb::value_error("Invalid QIR bitcode");
+  }
+  std::optional<QDMI_Program_Format> format;
+  for (const auto& function : *module) {
+    if (!function.hasFnAttribute(qir::ENTRY_POINT_ATTR)) {
+      continue;
+    }
+    if (format) {
+      throw nb::value_error("QIR requires exactly one entry point");
+    }
+    const auto attribute = function.getFnAttribute(qir::QIR_PROFILES_ATTR);
+    const auto profile = attribute.isStringAttribute()
+                             ? attribute.getValueAsString()
+                             : llvm::StringRef{};
+    if (profile.compare(qir::BASE_PROFILE) == 0) {
+      format = binary ? QDMI_PROGRAM_FORMAT_QIRBASEMODULE
+                      : QDMI_PROGRAM_FORMAT_QIRBASESTRING;
+    } else if (profile.compare(qir::ADAPTIVE_PROFILE) == 0) {
+      format = binary ? QDMI_PROGRAM_FORMAT_QIRADAPTIVEMODULE
+                      : QDMI_PROGRAM_FORMAT_QIRADAPTIVESTRING;
+    } else {
+      throw nb::value_error(
+          "QIR entry point requires a Base or Adaptive profile");
+    }
+  }
+  if (!format) {
+    throw nb::value_error("QIR requires exactly one entry point");
+  }
+  return format;
+}
+
+[[nodiscard]] static qdmi::Job
+executeQIRProgram(const mlir::QIRProgram& program, size_t shots,
+                  uint64_t seed) {
+  auto copy = copyProgram(program);
+  llvm::SmallVector<char> buffer;
+  llvm::raw_svector_ostream stream(buffer);
+  withDiagnostics(program.context().get(), "cannot export QIR",
+                  [&] { return std::move(copy).intoBitcode(stream); });
+  const auto format = program.profile() == mlir::QIRProfile::Base
+                          ? QDMI_PROGRAM_FORMAT_QIRBASEMODULE
+                          : QDMI_PROGRAM_FORMAT_QIRADAPTIVEMODULE;
+  return executeQIR(std::as_bytes(std::span(buffer)), format, shots, seed);
+}
+
+[[nodiscard]] static std::optional<qdmi::Job>
+executeQIRInput(nb::handle program, size_t shots, uint64_t seed) {
+  if (nb::isinstance<mlir::QIRProgram>(program)) {
+    return executeQIRProgram(nb::cast<const mlir::QIRProgram&>(program), shots,
+                             seed);
+  }
+  if (nb::isinstance<nb::bytes>(program)) {
+    const auto bytes = nb::borrow<nb::bytes>(program);
+    const llvm::StringRef payload(static_cast<const char*>(bytes.data()),
+                                  bytes.size());
+    return executeQIR(std::as_bytes(std::span(payload.data(), payload.size())),
+                      *qirFormat(payload, true), shots, seed);
+  }
+  if (nb::isinstance<nb::str>(program)) {
+    const auto payload = nb::cast<std::string_view>(program);
+    if (auto format = qirFormat(payload, false)) {
+      // Python's UTF-8 storage includes the QDMI text terminator.
+      return executeQIR(
+          std::as_bytes(std::span(payload.data(), payload.size() + 1)), *format,
+          shots, seed);
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] static DenseVector qirState(const qdmi::Job& job) {
+  auto values = [&] {
+    const nb::gil_scoped_release release;
+    return unwrap(job.getDenseStateVector());
+  }();
+  return bindings::ownedArray(std::move(values));
 }
 
 [[nodiscard]] static DenseVector simulateDense(PythonInputTypes& types,
                                                const nb::handle program) {
+  if (auto job = executeQIRInput(program, 0, 0)) {
+    return qirState(*job);
+  }
   return withQCOProgram(types, program, [](const mlir::QCOProgram& qco) {
-    dd::Package ddPackage(0);
+    auto ddPackage = unwrap(dd::Package::create(0));
     auto func = entryFunc(qco);
     const auto state = withDiagnostics(
         func.getContext(), "cannot simulate this QCO program",
-        [&] { return mlir::qco::simulateStatevector(func, ddPackage); });
+        [&] { return mlir::qco::simulateStatevector(func, *ddPackage); });
     return toDenseVector(state);
   });
 }
@@ -1016,8 +1266,23 @@ buildDenseFunctionality(PythonInputTypes& types, const nb::handle program) {
 [[nodiscard]] static std::map<std::string, size_t>
 sample(PythonInputTypes& types, const nb::handle program, size_t shots,
        uint64_t seed) {
+  if (shots == 0) {
+    return {};
+  }
+  if (auto job = executeQIRInput(program, shots, seed)) {
+    const nb::gil_scoped_release release;
+    return unwrap(job->getCounts());
+  }
   return withQCOProgram(types, program, [&](const mlir::QCOProgram& qco) {
     return sampleQCO(qco, shots, seed);
+  });
+}
+
+[[nodiscard]] static std::vector<dd::fp> expectationValues(
+    PythonInputTypes& types, const nb::handle program,
+    const std::vector<std::map<std::string, dd::fp>>& observables) {
+  return withQCOProgram(types, program, [&](const mlir::QCOProgram& qco) {
+    return expectationValuesQCO(qco, observables);
   });
 }
 
@@ -1026,20 +1291,50 @@ template <class Benchmark>
 generateBenchmark(const Benchmark& benchmark) {
   auto generated = bench::generate(benchmark);
   if (mlir::failed(generated)) {
-    throw std::runtime_error("failed to generate benchmark");
+    throw nb::builtin_exception(nb::exception_type::runtime_error,
+                                "failed to generate benchmark");
   }
   return std::move(*generated);
 }
 
-NB_MODULE(MQT_CORE_MODULE_NAME, m) {
-#ifdef __APPLE__
-  nb::register_exception_translator(&translateRuntimeError);
-#endif
+[[nodiscard]] static llvm::Expected<std::string>
+exportQPYFile(mlir::QCProgram program,
+              const mlir::TargetEnvironment* environment) {
+  const nb::gil_scoped_acquire acquire;
+  try {
+    auto circuit = qpyCircuit(std::move(program), environment);
+    auto data = nb::cast<nb::bytes>(writeQPY(circuit));
+    return std::string(data.c_str(), data.size());
+  } catch (const std::exception& error) {
+    return llvm::createStringError(
+        std::make_error_code(std::errc::invalid_argument), error.what());
+  }
+}
 
+[[nodiscard]] static llvm::Expected<std::string>
+exportQPY(mlir::QCProgram program, const mlir::TargetEnvironment& environment) {
+  return exportQPYFile(std::move(program), &environment);
+}
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): module entry point.
+void registerMLIR(nb::module_& m) {
   m.doc() = "MQT Core MLIR compiler bindings.";
+  const auto metadata = nb::module_::import_("importlib.metadata");
+  bool qpyAvailable = false;
+  try {
+    const auto version = metadata.attr("version")("qiskit");
+    if (nb::isinstance<nb::str>(version) &&
+        bindings::qiskit::supportsVersion(nb::cast<std::string>(version))) {
+      mlir::setQPYExporter(&exportQPY);
+      qpyAvailable = true;
+    }
+  } catch (const nb::python_error& error) {
+    if (!error.matches(metadata.attr("PackageNotFoundError"))) {
+      throw;
+    }
+  }
 
   nb::module_::import_("typing");
-  nb::module_::import_("mqt.core.qdmi");
   const auto inputTypes = std::make_shared<PythonInputTypes>();
   [[maybe_unused]] const auto initialQiskitType = inputTypes->quantumCircuit();
 
@@ -1060,6 +1355,8 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
       .value("QCO_OPTIMIZED", OutputFormat::QCOOptimized,
              "QCO after the configured optimization pipeline.")
       .value("QC", OutputFormat::QC, "QC after the optimized QCO round trip.")
+      .value("OPENQASM2", OutputFormat::OpenQASM2,
+             "OpenQASM 2 with bound parameters.")
       .value("OPENQASM3", OutputFormat::OpenQASM3,
              "OpenQASM 3 after the optimized QCO round trip.")
       .value("IQM_JSON", OutputFormat::IQMJSON,
@@ -1068,14 +1365,17 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
       .value("QIR_BASE", OutputFormat::QIRBase, "QIR for the Base Profile.")
       .value("QIR_ADAPTIVE", OutputFormat::QIRAdaptive,
              "QIR for the Adaptive Profile.")
-      .value("QISKIT", OutputFormat::Qiskit, "A Qiskit QuantumCircuit.");
+      .value("QISKIT", OutputFormat::Qiskit, "A Qiskit QuantumCircuit.")
+      .value("QPY", OutputFormat::QPY, "A QPY 17 binary circuit.");
 
   nb::enum_<mlir::PayloadEncoding>(m, "PayloadEncoding",
-                                   "Payload representation encoding.")
+                                   "Text or binary program encoding.")
       .value("TEXT", mlir::PayloadEncoding::Text)
       .value("BINARY", mlir::PayloadEncoding::Binary);
 
-  nb::class_<mlir::PayloadFormat>(m, "PayloadFormat", "Exact payload identity.")
+  nb::class_<mlir::PayloadFormat>(
+      m, "PayloadFormat",
+      "Selected program format and accepted receiver versions.")
       .def(nb::init<std::string, std::string, std::string,
                     mlir::PayloadEncoding>(),
            "format_id"_a, "version"_a, "profile"_a = "",
@@ -1086,8 +1386,8 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
       .def_rw("encoding", &mlir::PayloadFormat::encoding);
 
   auto programConstraint =
-      nb::class_<mlir::ProgramConstraint>(m, "ProgramConstraint",
-                                          "One payload capability constraint.")
+      nb::class_<mlir::ProgramConstraint>(
+          m, "ProgramConstraint", "One limit on a supported program feature.")
           .def(nb::init<std::string, uint64_t>(), "constraint_id"_a, "value"_a)
           .def_rw("constraint_id", &mlir::ProgramConstraint::id)
           .def_rw("value", &mlir::ProgramConstraint::value);
@@ -1099,8 +1399,9 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
       mlir::ProgramConstraint::MAX_CASE_COUNT.str();
 
   auto programCapability =
-      nb::class_<mlir::ProgramCapability>(m, "ProgramCapability",
-                                          "One payload execution capability.")
+      nb::class_<mlir::ProgramCapability>(
+          m, "ProgramCapability",
+          "One program feature supported for execution.")
           .def(nb::init<std::string, uint64_t,
                         std::vector<mlir::ProgramConstraint>>(),
                "capability_id"_a, "value"_a = 0,
@@ -1108,6 +1409,8 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
           .def_rw("capability_id", &mlir::ProgramCapability::id)
           .def_rw("value", &mlir::ProgramCapability::value)
           .def_rw("constraints", &mlir::ProgramCapability::constraints);
+  programCapability.attr("CLASSICAL_ASSIGNMENT") =
+      mlir::ProgramCapability::CLASSICAL_ASSIGNMENT.str();
   programCapability.attr("FORWARD_BRANCHING") =
       mlir::ProgramCapability::FORWARD_BRANCHING.str();
   programCapability.attr("COUNTED_ITERATION") =
@@ -1117,8 +1420,15 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
   programCapability.attr("MULTIWAY_BRANCHING") =
       mlir::ProgramCapability::MULTIWAY_BRANCHING.str();
 
-  nb::class_<mlir::PayloadSpecification>(m, "PayloadSpecification",
-                                         "Selected payload execution contract.")
+  nb::class_<mlir::PayloadSpecification>(
+      m, "PayloadSpecification", nb::is_generic(),
+      nb::sig("class PayloadSpecification(typing.Generic[_TargetResultT_co])"),
+      R"pb(The format and program features selected for execution.
+
+A device may accept several formats with different restrictions. This object
+records one selection: its format, version, encoding, and allowed features,
+such as branches or loops. Pair it with a :class:`CompilerTarget` in a
+:class:`TargetEnvironment` to compile for that combination.)pb")
       .def(
           "__init__",
           [](mlir::PayloadSpecification& self, mlir::PayloadFormat format,
@@ -1132,18 +1442,25 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
           "payload_format"_a,
           "capabilities"_a = std::vector<mlir::ProgramCapability>{},
           "optional_capabilities_known"_a = false)
+      .def_static(
+          "from_program_format",
+          [](QDMI_Program_Format format) {
+            return unwrap(mlir::payloadSpecificationForProgramFormat(format));
+          },
+          "program_format"_a,
+          "The compiler-supported baseline features for a QDMI program format.")
       .def_prop_ro(
           "format",
           [](const mlir::PayloadSpecification& environment) {
             return environment.format();
           },
-          "The exact selected payload format.")
+          "The selected program format and accepted receiver versions.")
       .def_prop_ro(
           "capabilities",
           [](const mlir::PayloadSpecification& environment) {
             return toPythonList(environment.capabilities());
           },
-          "The effective payload capabilities.")
+          "The program features allowed by this specification.")
       .def_prop_ro("optional_capabilities_known",
                    &mlir::PayloadSpecification::optionalCapabilitiesKnown,
                    "Whether optional capability metadata is complete.");
@@ -1151,8 +1468,11 @@ NB_MODULE(MQT_CORE_MODULE_NAME, m) {
   auto compilerTarget = nb::class_<mlir::CompilerTarget>(
       m, "CompilerTarget", R"pb(Immutable MQT compiler target.
 
-Every target has either all-to-all or explicitly enumerated connectivity and
-either unrestricted or explicitly enumerated native-operation support.)pb");
+A target describes the hardware facts used during compilation without opening
+a device connection. Connectivity can be all-to-all or an explicit list of
+connections. Native operations can be unrestricted or listed individually with
+their supported sites and parameters. Use a :class:`TargetEnvironment` to combine
+these hardware facts with the format and program features accepted for execution.)pb");
 
   auto durationUnit = nb::class_<mlir::CompilerTarget::DurationUnit>(
       compilerTarget, "DurationUnit", "Unit for raw target timing metadata.");
@@ -1374,6 +1694,25 @@ Constants use absolute tolerance 1e-15 without angle wrapping.)pb")
                    &mlir::CompilerTarget::OperationCapability::fidelity,
                    "The default fidelity, if available.");
 
+  m.def(
+      "_native_r_gate",
+      [](const mlir::CompilerTarget::OperationCapability& capability) {
+        if (capability.canonicalName() != "r") {
+          return nb::object(nb::none());
+        }
+        const auto fixed = capability.fixedParameters();
+        nb::object phase = fixed.size() == 2 && fixed[1]
+                               ? nb::object(nb::float_(*fixed[1]))
+                               : nb::module_::import_("qiskit.circuit")
+                                     .attr("Parameter")("phi");
+        return bindings::qiskit::nativeRGate(capability.name().str(), phase);
+      },
+      "capability"_a,
+      nb::sig("def _native_r_gate(capability: "
+              "mqt.core.mlir.CompilerTarget.OperationCapability) "
+              "-> qiskit.circuit.Gate | None"),
+      "Construct the Qiskit native pulse definition, if applicable.");
+
   nb::enum_<mlir::CompilerTarget::GateKind>(
       compilerTarget, "GateKind", "Recognized native gate capability.")
       .value("U", mlir::CompilerTarget::GateKind::U)
@@ -1505,6 +1844,17 @@ Constants use absolute tolerance 1e-15 without angle wrapping.)pb")
           "The explicit operations, if present.");
 
   compilerTarget
+      .def_static(
+          "for_gate_set",
+          [](mlir::CompilerTarget::NativeOperations operations) {
+            return unwrap(
+                mlir::CompilerTarget::forGateSet(std::move(operations)));
+          },
+          "native_operations"_a,
+          "Create a gate-set target without device constraints.")
+      .def_prop_ro(
+          "has_device_constraints", &mlir::CompilerTarget::hasDeviceConstraints,
+          "Whether compilation assigns program qubits to device sites.")
       .def(
           "__init__",
           [](mlir::CompilerTarget& self, const size_t numSites,
@@ -1580,7 +1930,7 @@ Constants use absolute tolerance 1e-15 without angle wrapping.)pb")
               const nb::gil_scoped_release release;
               return mlir::compilerTargetFromDevice(device);
             }();
-            return takeResult(std::move(target));
+            return unwrap(std::move(target));
           },
           "device"_a, "Snapshot a circuit-model QDMI device.")
       .def_static("from_qiskit", &bindings::qiskit::importTarget, "source"_a,
@@ -1594,9 +1944,9 @@ Constants use absolute tolerance 1e-15 without angle wrapping.)pb")
 
 Args:
     source: Qiskit Target or BackendV2. Physical import requires a known positive qubit count.
-    operation_names: Qiskit Target operation names to retain. By default,
-        include every representable operation. Explicit selections must all be
-        representable.
+    operation_names: Qiskit Target operation names to retain. Default device
+        discovery includes CX, CY, and CZ among controlled gates. Explicitly
+        select additional supported controls by name.
     name: Override the target name. By default, use the backend name when
         source is a BackendV2; a Target produces an unnamed snapshot.
 
@@ -1610,39 +1960,19 @@ Raises:
     ValueError: If the selected operations or connectivity cannot be represented.)pb")
       .def_static(
           "from_device_id",
-          [](const std::string& deviceId,
-             std::optional<std::filesystem::path> driverPath,
-             std::optional<std::string> token,
-             std::optional<std::filesystem::path> authFile,
-             std::optional<std::string> authUrl,
-             std::optional<std::string> username,
-             std::optional<std::string> password,
-             std::optional<std::string> projectId,
-             std::optional<std::string> custom1,
-             std::optional<std::string> custom2,
-             std::optional<std::string> custom3,
-             std::optional<std::string> custom4,
-             std::optional<std::string> custom5) {
-            auto target = [&] {
+          [](const std::string& deviceId, const nb::kwargs& sessionParameters) {
+            const auto device = nb::cast<qdmi::Device>(
+                nb::module_::import_("mqt.core.qdmi")
+                    .attr("open_device")(deviceId, **sessionParameters));
+            auto target = [&device] {
               const nb::gil_scoped_release release;
-              auto device = openQDMIDevice(
-                  deviceId, std::move(driverPath), std::move(token),
-                  std::move(authFile), std::move(authUrl), std::move(username),
-                  std::move(password), std::move(projectId), std::move(custom1),
-                  std::move(custom2), std::move(custom3), std::move(custom4),
-                  std::move(custom5));
               return mlir::compilerTargetFromDevice(device);
             }();
-            return takeResult(std::move(target));
+            return unwrap(std::move(target));
           },
-          "device_id"_a, nb::kw_only(), "driver_path"_a = std::nullopt,
-          "token"_a = std::nullopt, "auth_file"_a = std::nullopt,
-          "auth_url"_a = std::nullopt, "username"_a = std::nullopt,
-          "password"_a = std::nullopt, "project_id"_a = std::nullopt,
-          "custom1"_a = std::nullopt, "custom2"_a = std::nullopt,
-          "custom3"_a = std::nullopt, "custom4"_a = std::nullopt,
-          "custom5"_a = std::nullopt,
-          "Open a client-visible device and snapshot its compiler target.")
+          "device_id"_a, "session_parameters"_a,
+          "Open a device through :func:`mqt.core.qdmi.open_device` and "
+          "snapshot its compiler target.")
       .def_prop_ro(
           "name",
           [](const mlir::CompilerTarget& target) {
@@ -1652,6 +1982,11 @@ Raises:
           "The target name, if available.")
       .def_prop_ro("duration_unit", &mlir::CompilerTarget::durationUnit,
                    "The target timing unit, if available.")
+      .def_prop_ro(
+          "placeable_sites", &mlir::CompilerTarget::placeableSites,
+          "Sites supporting a compiler-targetable single-qubit gate.\n\n"
+          "If the target supports measurement, these sites must also "
+          "support readout.")
       .def_prop_ro("num_sites", &mlir::CompilerTarget::numSites,
                    "The number of target sites.")
       .def_prop_ro(
@@ -1715,15 +2050,56 @@ Args:
         unrestricted support.)pb");
 
   nb::class_<mlir::TargetEnvironment>(
-      m, "TargetEnvironment",
-      "A compiler target and its selected payload specification.")
+      m, "TargetEnvironment", nb::is_generic(),
+      nb::sig("class TargetEnvironment(typing.Generic[_TargetResultT_co])"),
+      R"pb(A compiler target paired with an execution format and its restrictions.
+
+The target describes available gates and connectivity. The payload specification
+describes how the program will be represented and which classical operations and
+control flow it may use. Keep the environment to compile several programs for
+the same combination, or create one from a device with :meth:`from_device`.)pb")
       .def(nb::init<mlir::CompilerTarget, mlir::PayloadSpecification>(),
            "target"_a, "payload_specification"_a)
+      .def_static(
+          "from_qiskit", &bindings::qiskit::importTargetEnvironment, "source"_a,
+          nb::kw_only(), "native_num_qubits"_a = nb::none(), "strict"_a = false,
+          nb::sig(
+              "def from_qiskit(source: qiskit.transpiler.Target | "
+              "qiskit.providers.BackendV2, *, native_num_qubits: int | None "
+              "= None, strict: bool = False) -> "
+              "TargetEnvironment[qiskit.circuit.QuantumCircuit]"),
+          R"pb(Snapshot a Qiskit target and its output capabilities.
+
+Args:
+    source: Qiskit Target or BackendV2.
+    native_num_qubits: Build a gate-set target without device placement.
+        Pass the circuit's positive width to skip wider gates. None retains
+        the device topology.
+    strict: Raise ValueError for an applicable gate or constraint that MQT Core
+        cannot represent. By default, warn and omit unsupported gates.
+
+Returns:
+    The compiler target and supported Qiskit program features.)pb")
+      .def_static(
+          "from_device",
+          [](const nb::handle device,
+             std::optional<QDMI_Program_Format> programFormat) {
+            const auto resolved = resolveDevice(device);
+            const nb::gil_scoped_release release;
+            return unwrap(
+                mlir::targetEnvironmentFromDevice(resolved, programFormat));
+          },
+          "device"_a, nb::kw_only(), "program_format"_a = nb::none(),
+          nb::sig("def from_device(device: mqt.core.qdmi.Device | str, *, "
+                  "program_format: mqt.core.qdmi.ProgramFormat | None = None) "
+                  "-> TargetEnvironment[CompiledProgram]"),
+          "Snapshot a QDMI device and select its execution format.")
       .def_prop_ro("target", &mlir::TargetEnvironment::target,
                    "The compiler target.")
-      .def_prop_ro("payload_specification",
-                   &mlir::TargetEnvironment::payloadSpecification,
-                   "The selected payload specification.");
+      .def_prop_ro(
+          "payload_specification",
+          &mlir::TargetEnvironment::payloadSpecification,
+          "The selected execution format and supported program features.");
 
   auto program = nb::class_<mlir::Program>(
       m, "Program", R"pb(Base class for a typed MLIR compiler program.
@@ -1765,9 +2141,9 @@ and nested modules.)pb")
            "iterations"_a = mlir::MappingOptions{}.iterations,
            "lookahead"_a = mlir::MappingOptions{}.lookahead,
            "search_memory_limit"_a = mlir::MappingOptions{}.searchMemoryLimit)
-      .def_rw(
-          "trials", &mlir::MappingOptions::trials,
-          "Positive trial count; None uses the available logical CPU count.")
+      .def_rw("trials", &mlir::MappingOptions::trials,
+              "Positive trial count; None uses the available logical CPU "
+              "count, with a minimum of 8.")
       .def_rw("iterations", &mlir::MappingOptions::iterations,
               "Forward/backward refinement rounds; zero scores each start "
               "directly.")
@@ -1784,14 +2160,21 @@ Zero disables node expansion. Container overhead, caches, and IR are extra.)pb")
                                        R"pb(Shared compiler controls.
 
 An explicit seed overrides all compiler randomness; None preserves pass defaults and custom pipeline seeds.)pb")
-      .def(
-          nb::init<std::optional<uint64_t>, bool, bool, mlir::MappingOptions>(),
-          nb::kw_only(), "seed"_a = nb::none(), "enable_timing"_a = false,
-          "enable_statistics"_a = false, "mapping"_a = mlir::MappingOptions{})
+      .def(nb::init<std::optional<uint64_t>, bool, bool, mlir::MappingOptions,
+                    std::optional<std::filesystem::path>>(),
+           nb::kw_only(), "seed"_a = nb::none(), "enable_timing"_a = false,
+           "enable_statistics"_a = false, "mapping"_a = mlir::MappingOptions{},
+           "trace_file"_a = nb::none())
       .def_rw("seed", &mlir::CompilationOptions::seed)
       .def_rw("enable_timing", &mlir::CompilationOptions::enableTiming)
       .def_rw("enable_statistics", &mlir::CompilationOptions::enableStatistics)
-      .def_rw("mapping", &mlir::CompilationOptions::mapping);
+      .def_rw("mapping", &mlir::CompilationOptions::mapping)
+      .def_rw(
+          "trace_file", &mlir::CompilationOptions::traceFile,
+          R"pb(File for a Chrome trace of the native compilation, or None to disable tracing.
+
+The trace records MLIR actions, such as pass runs and pattern applications.
+Each call overwrites the file. Program sequences reject this option.)pb");
 
   nb::class_<mlir::QuantumProgramInfo>(
       m, "QuantumProgramInfo", R"pb(Quantum resources and static IR statistics.
@@ -1812,9 +2195,9 @@ Includes declarations in helper functions and excludes nested modules.)pb")
 
 Includes branches and region-control operations in helper functions, but
 excludes nested modules.)pb")
-      .def_ro(
-          "num_gates", &mlir::QuantumProgramInfo::numGates,
-          "Static entry-point gate count.\n\nSee :meth:`QCProgram.num_gates`.")
+      .def_ro("num_gates", &mlir::QuantumProgramInfo::numGates,
+              "MQT Core's static entry-point gate count.\n\nSee "
+              ":meth:`QCProgram.num_gates`.")
       .def_ro("num_single_qubit_gates",
               &mlir::QuantumProgramInfo::numSingleQubitGates,
               "Static single-qubit gate count.\n\n"
@@ -1840,45 +2223,87 @@ excludes nested modules.)pb")
 QC programs use reference semantics and represent frontend quantum programs
 before conversion to QCO.)pb");
   qcProgram
-      .def_static(
-          "from_mlir_str",
-          &FallibleFunctionAdapter<&mlir::QCProgram::fromMLIRString>::call,
-          "source"_a, "Parse a QC MLIR source string.")
-      .def_static(
-          "from_mlir_file",
-          &FallibleFunctionAdapter<&mlir::QCProgram::fromMLIRFile>::call,
-          "path"_a, "Parse QC MLIR from a file.")
-      .def_static(
-          "from_openqasm_str",
-          &FallibleFunctionAdapter<&mlir::QCProgram::fromOpenQASMString>::call,
-          "source"_a,
-          R"pb(Translate supported OpenQASM to QC MLIR.
+      .def_static("from_mlir_str", bindResult(&mlir::QCProgram::fromMLIRString),
+                  "source"_a, "Parse a QC MLIR source string.")
+      .def_static("from_mlir_file", bindResult(&mlir::QCProgram::fromMLIRFile),
+                  "path"_a, "Parse QC MLIR from a file.")
+      .def_static("from_openqasm_str",
+                  bindResult(&mlir::QCProgram::fromOpenQASMString), "source"_a,
+                  R"pb(Translate supported OpenQASM to QC MLIR.
+
+Accepts versionless input and versions 2.0, 3.0, and 3.1.)pb")
+      .def_static("from_openqasm_file",
+                  bindResult(&mlir::QCProgram::fromOpenQASMFile), "path"_a,
+                  R"pb(Translate a supported OpenQASM file to QC MLIR.
 
 Accepts versionless input and versions 2.0, 3.0, and 3.1.)pb")
       .def_static(
-          "from_openqasm_file",
-          &FallibleFunctionAdapter<&mlir::QCProgram::fromOpenQASMFile>::call,
-          "path"_a,
-          R"pb(Translate a supported OpenQASM file to QC MLIR.
-
-Accepts versionless input and versions 2.0, 3.0, and 3.1.)pb")
-      .def_static(
-          "from_qiskit", &bindings::qiskit::importCircuit, "circuit"_a,
-          nb::sig("def from_qiskit(circuit: qiskit.circuit.QuantumCircuit) "
-                  "-> QCProgram"),
+          "from_qiskit",
+          [](const nb::handle circuit, const bool native) {
+            return bindings::qiskit::importCircuit(circuit, native);
+          },
+          "circuit"_a, nb::kw_only(), "native"_a = false,
+          nb::sig("def from_qiskit(circuit: qiskit.circuit.QuantumCircuit, *, "
+                  "native: bool = False) -> QCProgram"),
           R"pb(Translate a Qiskit {py:class}`~qiskit.circuit.QuantumCircuit` to QC MLIR.
 
 Args:
     circuit: Circuit to import. A complete transpiler layout is retained as
-        metadata.)pb")
+        metadata.
+    native: Whether the circuit is already compiled for a device. Fixes circuit
+        indices to device qubits and preserves gate names and operands without
+        importing definitions. The caller validates device support and placements.)pb")
+      .def_static(
+          "from_pennylane", &bindings::pennylane::importCircuit, "tape"_a,
+          nb::kw_only(), "wires"_a = nb::none(),
+          nb::sig("def from_pennylane(tape: pennylane.tape.QuantumScript, *, "
+                  "wires: collections.abc.Sequence[collections.abc.Hashable] | "
+                  "None = None) -> QCProgram"),
+          R"pb(Translate a preprocessed PennyLane {py:class}`~pennylane.tape.QuantumScript` to QC MLIR.
+
+The tape must contain supported native gates after decomposition, measurement
+basis rotations, and mid-circuit measurement deferral. Touched wires are measured;
+untouched wires contribute known zeros. Results follow the supplied wire order
+(the tape's wire order by default).
+PennyLane's terminal measurements are evaluated from these samples by the device.
+
+Args:
+    tape: Preprocessed tape to import.
+    wires: Wire order for the measured results. Defaults to the tape's wire order.)pb")
       .def("copy", &copyProgram<mlir::QCProgram>,
            "Return an independent copy of this program.")
-      .def("cleanup", &FallibleMemberAdapter<&mlir::QCProgram::cleanup>::call,
-           "Run the standard QC cleanup pipeline in place.")
+      .def(
+          "cleanup", &FallibleMemberAdapter<&mlir::QCProgram::cleanup>::call,
+          R"pb(Fold classical values and remove structural scaffolding in place.
+
+Preserve supplied unitary gates. Use explicit quantum optimization passes to
+cancel, fuse, or specialize gates.)pb")
       .def(
           "normalize_global_phases",
           &FallibleMemberAdapter<&mlir::QCProgram::normalizeGlobalPhases>::call,
           "Normalize scoped global phases in place.")
+      .def(
+          "to_openqasm2",
+          [](mlir::QCProgram& program, const bool copy) {
+            auto source = copiedOrConsumed(program, copy);
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "cannot export QC program to OpenQASM 2",
+                [&] { return std::move(source).intoOpenQASM2(); });
+          },
+          nb::kw_only(), "copy"_a = false,
+          R"pb(Emit OpenQASM 2, discarding program-wide global phase.
+
+Parameters must be bound, indices static, and classical storage limited to
+output registers written by measurements. Register-equality conditions can guard
+gates, resets, and measurements. Other runtime control flow and unsupported
+modifiers raise an error. Use ``compile_program`` to lower static loops before
+export.
+
+The source is consumed, including on failure. Set ``copy=True`` to preserve it.
+
+Args:
+    copy: Export a copy of the program.)pb")
       .def(
           "to_openqasm3",
           [](mlir::QCProgram& program, const bool copy) {
@@ -1889,7 +2314,10 @@ Args:
                 [&] { return std::move(source).intoOpenQASM3(); });
           },
           nb::kw_only(), "copy"_a = false,
-          R"pb(Clean up and emit this QC program as OpenQASM 3 without QCO optimization.
+          R"pb(Emit this QC program as OpenQASM 3.
+
+Export promotes eligible classical storage to SSA values. Use ``compile_program``
+for optimization before export.
 
 The source is consumed, including when export fails. Set ``copy=True`` to preserve it.
 
@@ -1921,18 +2349,41 @@ Args:
           "to_qco",
           [](mlir::QCProgram& value, const bool copy) {
             auto source = copiedOrConsumed(value, copy);
-            return takeResult(std::move(source).intoQCO());
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoQCO(); });
           },
           nb::kw_only(), "copy"_a = false,
           R"pb(Convert this program to QCO.
 
 The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb")
       .def(
+          "to_iqm_json",
+          [](mlir::QCProgram& value, const mlir::CompilerTarget& target,
+             const bool copy) {
+            auto source = copiedOrConsumed(value, copy);
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoIQMJSON(target); });
+          },
+          "target"_a, nb::kw_only(), "copy"_a = false,
+          R"pb(Serialize PRX/CZ gates and terminal readout as IQM JSON.
+
+Qubits must be static target sites. Each output bit must have one terminal
+measurement. Entry-point global phases are normalized and discarded.
+This performs no routing, gate synthesis, or optimization.
+The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb")
+      .def(
           "to_qir",
           [](mlir::QCProgram& value, const mlir::QIRProfile profile,
              const bool copy) {
             auto source = copiedOrConsumed(value, copy);
-            return takeResult(std::move(source).intoQIR(profile));
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoQIR(profile); });
           },
           "profile"_a, nb::kw_only(), "copy"_a = false,
           R"pb(Lower this program to QIR for the requested profile.
@@ -1940,7 +2391,11 @@ The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb")
 Entry results may be direct measurements or CBit registers. Adaptive Profile
 also supports computed Boolean (``i1``) results. Other scalar outputs are
 unsupported. The generated QIR returns a zero execution status.
-Base conversion unrolls static counted loops; Adaptive conversion retains them.
+Both profiles lower supported controls, inverses, and powers on individual operations.
+Base requires straight-line quantum operations. Adaptive retains loops and promotes
+eligible classical memory to SSA values. Use ``compile_program`` to inline calls
+with quantum-register arguments and unroll eligible multi-operation modifiers and
+bounded Base loops.
 The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb");
 
   auto qcoProgram = nb::class_<mlir::QCOProgram, mlir::Program>(
@@ -1949,18 +2404,19 @@ The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb");
 QCO programs use value semantics and expose optimization and transformation
 operations.)pb");
   qcoProgram
-      .def_static(
-          "from_mlir_str",
-          &FallibleFunctionAdapter<&mlir::QCOProgram::fromMLIRString>::call,
-          "source"_a, "Parse a QCO MLIR source string.")
-      .def_static(
-          "from_mlir_file",
-          &FallibleFunctionAdapter<&mlir::QCOProgram::fromMLIRFile>::call,
-          "path"_a, "Parse QCO MLIR from a file.")
+      .def_static("from_mlir_str",
+                  bindResult(&mlir::QCOProgram::fromMLIRString), "source"_a,
+                  "Parse a QCO MLIR source string.")
+      .def_static("from_mlir_file", bindResult(&mlir::QCOProgram::fromMLIRFile),
+                  "path"_a, "Parse QCO MLIR from a file.")
       .def("copy", &copyProgram<mlir::QCOProgram>,
            "Return an independent copy of this program.")
-      .def("cleanup", &FallibleMemberAdapter<&mlir::QCOProgram::cleanup>::call,
-           "Run the standard QCO cleanup pipeline in place.")
+      .def(
+          "cleanup", &FallibleMemberAdapter<&mlir::QCOProgram::cleanup>::call,
+          R"pb(Fold classical values and remove structural scaffolding in place.
+
+Preserve supplied unitary gates. Use explicit quantum optimization passes to
+cancel, fuse, or specialize gates.)pb")
       .def("normalize_global_phases",
            &FallibleMemberAdapter<
                &mlir::QCOProgram::normalizeGlobalPhases>::call,
@@ -1968,12 +2424,25 @@ operations.)pb");
       .def(
           "run_pass_pipeline",
           [](mlir::QCOProgram& program, const std::string& pipeline,
-             mlir::CompilationOptions options) {
-            requireValid(program);
-            requireSuccess(program.runPassPipeline(pipeline, options));
+             const mlir::TargetEnvironment* environment,
+             // Snapshot mutable options before releasing the GIL.
+             // NOLINTNEXTLINE(performance-unnecessary-value-param)
+             mlir::CompilationOptions options, bool preserveLayout) {
+            FallibleMemberAdapter<&mlir::QCOProgram::runPassPipeline>::call(
+                program, pipeline, options, environment, preserveLayout);
           },
-          "pipeline"_a, nb::kw_only(), "options"_a = mlir::CompilationOptions{},
-          "Run a textual MLIR pass pipeline in place.")
+          "pipeline"_a, nb::kw_only(), "target_environment"_a = nb::none(),
+          "options"_a = mlir::CompilationOptions{}, "preserve_layout"_a = false,
+          nb::call_guard<nb::gil_scoped_release>(),
+          R"pb(Run a textual MLIR pass pipeline in place.
+
+The supplied target environment replaces the existing one after parsing succeeds
+and remains attached for subsequent passes. None retains the existing environment.
+Only the requested passes run; no default target compilation stages are added.
+Layout metadata is cleared unless ``preserve_layout=True``. Set this only when
+the passes keep wire and site identities or update the layout to reflect changes.
+The flag itself does not create or validate a mapping. Execution failure can leave
+partial changes; use ``copy()`` to preserve the input.)pb")
       .def("merge_single_qubit_rotation_gates",
            &FallibleMemberAdapter<
                &mlir::QCOProgram::mergeSingleQubitRotationGates>::call,
@@ -2004,8 +2473,9 @@ operations.)pb");
            nb::kw_only(), "min_qubits"_a = 3,
            R"pb(Decompose gates that act on at least min_qubits qubits.
 
-Supports controlled X/Y/Z/SWAP and RX/RY/RZ gates, qco.rccx, and constant-angle phase gates. min_qubits must be
-at least 3; default 3 means wider than two-qubit.)pb")
+Supports controlled X/Y/Z/P/SWAP and RX/RY/RZ gates and qco.rccx. min_qubits must be
+at least 3. The pass borrows and restores ancilla qubits when this reduces the
+estimated entangling cost. It allocates no additional qubits.)pb")
       .def(
           "compile_for_target",
           [](mlir::QCOProgram& program,
@@ -2023,7 +2493,9 @@ at least 3; default 3 means wider than two-qubit.)pb")
           "options"_a = mlir::CompilationOptions{},
           R"pb(Compile for the target and attach layout metadata when possible.
 
-Reject existing layout metadata. Do not rely on program contents if compilation fails. Failures raise
+Compose an attached layout without sites, such as an imported Qiskit layout, with
+placement and routing when every qubit is allocated in the entry block. Reject other
+layout metadata. Do not rely on program contents if compilation fails. Failures raise
 RuntimeError with MLIR diagnostics.)pb")
       .def(
           "synthesize_for_target",
@@ -2040,15 +2512,19 @@ RuntimeError with MLIR diagnostics.)pb")
           "options"_a = mlir::CompilationOptions{},
           R"pb(Synthesize native operations without routing.
 
-Dynamic qubits require all-to-all connectivity and receive layout metadata when possible. Static qubits keep
-their device site IDs and must fit the target topology. Do not rely on the program contents if synthesis fails.
+For device targets, allocated program qubits require all-to-all connectivity
+and receive layout metadata when possible. Static device-site references keep
+their IDs and must fit the target topology. Do not rely on the program contents if synthesis fails.
 Failures raise RuntimeError with the emitted MLIR diagnostics.)pb")
       .def(
           "to_qiskit",
           [](mlir::QCOProgram& program, const mlir::CompilerTarget* target,
              const bool copy) {
             auto source = copiedOrConsumed(program, copy);
-            auto qc = takeResult(std::move(source).intoQC());
+            const auto context = source.context();
+            auto qc = withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoQC(); });
             return bindings::qiskit::exportCircuit(std::move(qc), target);
           },
           nb::kw_only(), "target"_a = nb::none(), "copy"_a = false,
@@ -2070,7 +2546,10 @@ Args:
           "to_qc",
           [](mlir::QCOProgram& value, const bool copy) {
             auto source = copiedOrConsumed(value, copy);
-            return takeResult(std::move(source).intoQC());
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoQC(); });
           },
           nb::kw_only(), "copy"_a = false,
           R"pb(Convert this program to QC.
@@ -2080,7 +2559,10 @@ The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb")
           "to_jeff",
           [](mlir::QCOProgram& value, const bool copy) {
             auto source = copiedOrConsumed(value, copy);
-            return takeResult(std::move(source).intoJeff());
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoJeff(); });
           },
           nb::kw_only(), "copy"_a = false,
           R"pb(Convert this program to ``jeff`` MLIR.
@@ -2125,7 +2607,7 @@ further compilation.)pb");
               }
               views.emplace_back(data, size);
             }
-            mlir::FailureOr<mlir::JeffProgram> program;
+            std::optional<llvm::Expected<mlir::JeffProgram>> program;
             auto exception = kj::runCatchingExceptions([&] {
               capnp::SegmentArrayMessageReader reader(
                   kj::arrayPtr(views.data(), views.size()));
@@ -2133,9 +2615,10 @@ further compilation.)pb");
                   reader.getRoot<::jeff::Module>());
             });
             KJ_IF_MAYBE (error, exception) {
-              throw std::runtime_error(error->getDescription().cStr());
+              throw nb::builtin_exception(nb::exception_type::runtime_error,
+                                          error->getDescription().cStr());
             }
-            return takeResult(std::move(program));
+            return unwrap(std::move(*program));
           },
           "segments"_a.noconvert(),
           R"pb(Deserialize a ``jeff`` program from Cap'n Proto segments.
@@ -2150,11 +2633,10 @@ returned program does not retain the buffers.)pb")
             const auto view =
                 std::span(reinterpret_cast<const std::byte*>(bytes.c_str()),
                           bytes.size());
-            return takeResult(mlir::JeffProgram::fromBytes(view));
+            return unwrap(mlir::JeffProgram::fromBytes(view));
           },
           "data"_a, "Deserialize a ``jeff`` program from bytes.")
-      .def_static("from_file",
-                  &FallibleFunctionAdapter<&mlir::JeffProgram::fromFile>::call,
+      .def_static("from_file", bindResult(&mlir::JeffProgram::fromFile),
                   "path"_a, "Read a ``jeff`` program from a file.")
       .def("copy", &copyProgram<mlir::JeffProgram>,
            "Return an independent copy of this program.")
@@ -2165,7 +2647,9 @@ returned program does not retain the buffers.)pb")
           [](const mlir::JeffProgram& value) {
             requireValid(value);
             auto message = std::make_unique<capnp::MallocMessageBuilder>();
-            value.toMessage(*message);
+            withDiagnostics<nb::exception_type::runtime_error>(
+                value.module().getContext(), "cannot serialize jeff program",
+                [&] { return value.toMessage(*message); });
             const nb::capsule owner(message.get(), [](void* pointer) noexcept {
               delete static_cast<capnp::MallocMessageBuilder*>(pointer);
             });
@@ -2188,7 +2672,9 @@ segment data is copied or flattened.)pb")
           [](const mlir::JeffProgram& value) {
             requireValid(value);
             capnp::MallocMessageBuilder message;
-            value.toMessage(message);
+            withDiagnostics<nb::exception_type::runtime_error>(
+                value.module().getContext(), "cannot serialize jeff program",
+                [&] { return value.toMessage(message); });
             const auto serialized = capnp::messageToFlatArray(message);
             const auto bytes = serialized.asBytes();
             return nb::bytes(bytes.begin(), bytes.size());
@@ -2200,7 +2686,10 @@ segment data is copied or flattened.)pb")
           "to_qco",
           [](mlir::JeffProgram& value, const bool copy) {
             auto source = copiedOrConsumed(value, copy);
-            return takeResult(std::move(source).intoQCO());
+            const auto context = source.context();
+            return withDiagnostics<nb::exception_type::runtime_error>(
+                context.get(), "Compiler action failed",
+                [&] { return std::move(source).intoQCO(); });
           },
           nb::kw_only(), "copy"_a = false,
           R"pb(Convert this program to QCO.
@@ -2211,8 +2700,17 @@ The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb");
       m, "IQMJSONProgram", "An immutable output-only IQM circuit object.")
       .def_prop_ro("source", &mlir::IQMJSONProgram::source,
                    "The emitted IQM JSON source.")
-      .def("write", &FallibleMemberAdapter<&mlir::IQMJSONProgram::write>::call,
-           "path"_a, "Write the IQM JSON source to a file.")
+      .def(
+          "write",
+          [](const mlir::IQMJSONProgram& program,
+             const std::filesystem::path& path) {
+            if (auto error = program.write(path)) {
+              throw nb::builtin_exception(
+                  nb::exception_type::runtime_error,
+                  llvm::toString(std::move(error)).c_str());
+            }
+          },
+          "path"_a, "Write the IQM JSON source to a file.")
       .def("__str__", &mlir::IQMJSONProgram::str,
            "Return the emitted IQM JSON source.");
 
@@ -2221,8 +2719,17 @@ The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb");
       "An immutable compiler program containing OpenQASM 3 source.")
       .def_prop_ro("source", &mlir::OpenQASMProgram::source,
                    "The emitted OpenQASM 3 source.")
-      .def("write", &FallibleMemberAdapter<&mlir::OpenQASMProgram::write>::call,
-           "path"_a, "Write the emitted source to a file.")
+      .def(
+          "write",
+          [](const mlir::OpenQASMProgram& program,
+             const std::filesystem::path& path) {
+            if (auto error = program.write(path)) {
+              throw nb::builtin_exception(
+                  nb::exception_type::runtime_error,
+                  llvm::toString(std::move(error)).c_str());
+            }
+          },
+          "path"_a, "Write the emitted source to a file.")
       .def("__str__", &mlir::OpenQASMProgram::str,
            "Return the emitted OpenQASM 3 source.");
 
@@ -2232,6 +2739,28 @@ The source is consumed even on failure. Set ``copy=True`` to preserve it.)pb");
 QIR programs retain their target profile and can be emitted as LLVM IR or
 LLVM bitcode.)pb");
   qirProgram
+      .def(
+          "simulate",
+          [](const mlir::QIRProgram& self) {
+            return qirState(executeQIRProgram(self, 0, 0));
+          },
+          "Return the uncollapsed statevector in QIR runtime qubit order; "
+          "reset and measurement-dependent "
+          "feedback are unsupported.")
+      .def(
+          "sample",
+          [](const mlir::QIRProgram& self, size_t shots,
+             uint64_t seed) -> std::map<std::string, size_t> {
+            if (shots == 0) {
+              return {};
+            }
+            auto job = executeQIRProgram(self, shots, seed);
+            const nb::gil_scoped_release release;
+            return unwrap(job.getCounts());
+          },
+          "shots"_a = 1024U, "seed"_a = 0U,
+          "Sample recorded outputs. Zero selects random seeding; fixed seeds "
+          "must fit a positive signed 32-bit integer.")
       .def("copy", &copyProgram<mlir::QIRProgram>,
            "Return an independent copy of this program.")
       .def("cleanup", &FallibleMemberAdapter<&mlir::QIRProgram::cleanup>::call,
@@ -2292,8 +2821,6 @@ Args:
     path: Destination file.
     copy: Preserve the source program by exporting a copy.)pb");
 
-  nb::module_::import_("mqt.core.dd");
-
   qcoProgram.def(
       "build_functionality", &buildQCOFunctionality, "dd_package"_a,
       // Keep the DD package alive while the returned matrix DD is alive.
@@ -2330,6 +2857,30 @@ Returns:
 Raises:
     ValueError: When ``initial_state`` has no live reference in ``dd_package``,
         has too few qubits, or the program is unsupported for simulation.)pb");
+
+  qcoProgram.def(
+      "expectation_values", &expectationValuesQCO, "observables"_a,
+      R"pb(Evaluate Pauli observables on the state prepared by this program.
+
+The calculation starts with all qubits in zero and evaluates every observable on
+the resulting state before measurement. It uses decision diagrams, so it does not
+need dense state or observable arrays. The program remains available after the
+call. Terminal measurements are deferred under the same conditions as
+:func:`mqt.core.mlir.simulate`; resets and measurement-dependent evolution are
+unsupported.
+
+Args:
+    observables: Sequence of mappings from Pauli strings to finite real
+        coefficients. Each string spans every program wire and contains only
+        ``I``, ``X``, ``Y`` and ``Z``, with the rightmost character acting on
+        wire zero. An empty mapping represents the zero observable.
+
+Returns:
+    Numerical expectation values in observable order.
+
+Raises:
+    ValueError: When an observable is invalid or the program cannot prepare an
+        uncollapsed state, or an expectation is not finite.)pb");
 
   qcoProgram.def("sample", &sampleQCO, "shots"_a = 1024U, "seed"_a = 0U,
                  R"pb(Sample the declared outputs of a QCO program.
@@ -2370,42 +2921,130 @@ Raises:
   m.def("simulate", PythonInputAdapter<&simulateDense>{inputTypes}, "program"_a,
         nb::sig("def simulate(program: str | os.PathLike[str] | "
                 "qiskit.circuit.QuantumCircuit | QCProgram | QCOProgram | "
-                "JeffProgram | OpenQASMProgram) -> "
+                "JeffProgram | OpenQASMProgram | QIRProgram | bytes) -> "
                 "typing.Annotated[numpy.typing.NDArray[numpy.complex128], "
                 "{'shape': (None,)}]"),
-        R"pb(Simulate a closed compiler input from the all-zero state.
+        R"pb(Simulate a program with all inputs bound from the all-zero state.
 
-The DD package is managed internally. Terminal measurements returned directly
-or stored in returned classical registers do not collapse the state.
-Mid-circuit measurement feedback and resets are unsupported; use
-:py:meth:`QCOProgram.simulate` with an explicit DD package for those workflows
-or for a custom initial state.
+The program must have no unbound inputs. This function returns the statevector
+before final measurements. Those measurements must be returned directly or
+stored in returned classical registers. MQT Core manages the decision diagram internally.
+
+For a custom initial state, resets, or mid-circuit measurement feedback, use
+:meth:`QCOProgram.simulate` with an explicit DD package.
 
 Args:
-    program: Compiler input to lower directly to QCO.
+    program: Compiler input, compiled QIR, or QIR text/bitcode.
+        QIR profile and version are read from module metadata. Other inputs
+        lower to QCO.
 
 Returns:
-    Full statevector, materialized directly into the returned NumPy array.
+    Full statevector in runtime qubit order, materialized into a NumPy array.
+    Compiled QIR may remove or reorder source qubits.
 
 Raises:
     MemoryError: When the dense statevector does not fit in memory.
-    ValueError: When the program is not closed, is unsupported for statevector
-        simulation, or the statevector dimensions exceed addressable memory.)pb");
+    ValueError: When the program has unbound inputs, is unsupported for statevector
+        simulation, or the statevector dimensions exceed addressable memory.
+    RuntimeError: When QIR execution fails.)pb");
 
   m.def("sample", PythonInputAdapter<&sample>{inputTypes}, "program"_a,
         "shots"_a = 1024U, "seed"_a = 0U,
         nb::sig("def sample(program: str | os.PathLike[str] | "
                 "qiskit.circuit.QuantumCircuit | QCProgram | QCOProgram | "
-                "JeffProgram | OpenQASMProgram, shots: int = 1024, seed: int = "
+                "JeffProgram | OpenQASMProgram | QIRProgram | bytes, shots: "
+                "int = 1024, seed: int = "
                 "0) -> dict[str, int]"),
-        R"pb(Sample a supported input after translating or converting it to QCO.
+        R"pb(Sample a supported compiler input or QIR program.
+
+An existing QCO program is used without copying. See :meth:`QCOProgram.sample`
+for shot counts, seeds, result ordering, and errors. QIR text and bitcode run in
+the bundled DDSIM worker, which reads the profile and version from the module
+metadata. For QIR, use seed 0 for randomness or a positive signed 32-bit integer
+for reproducible sampling. Execute only trusted QIR: its profile declaration
+does not validate arbitrary LLVM code.)pb");
+
+  m.def(
+      "expectation_values", PythonInputAdapter<&expectationValues>{inputTypes},
+      "program"_a, "observables"_a,
+      nb::sig("def expectation_values(program: str | os.PathLike[str] | "
+              "qiskit.circuit.QuantumCircuit | QCProgram | QCOProgram | "
+              "JeffProgram | OpenQASMProgram, observables: "
+              "collections.abc.Sequence[collections.abc.Mapping[str, float]]) "
+              "-> list[float]"),
+      R"pb(Evaluate Pauli observables after translating or converting an input to QCO.
 
 An existing QCO program is used without copying. See
-{py:meth}`QCOProgram.sample` for the shot, seed, histogram, and error
-contracts.)pb");
+:meth:`QCOProgram.expectation_values` for supported observables, state
+preparation, and errors.)pb");
+
+  nb::class_<mlir::ResultLayout>(
+      m, "ResultLayout",
+      R"pb(Reconstruct program output bits from device samples.
+
+This map describes classical output order, not qubit placement. Entry i in
+:attr:`bits` gives the raw sample bit used for program output bit i, or None
+when that output is always zero. Both indices count from the least significant
+bit; displayed bitstrings put the most significant bit first.)pb")
+      .def_ro("raw_width", &mlir::ResultLayout::rawWidth,
+              "The number of bits in each raw receiver sample.")
+      .def_ro("bits", &mlir::ResultLayout::bits,
+              "Program output bit to raw sample bit, or None for zero, in "
+              "LSB-first order.")
+      .def(
+          "decode_bits",
+          [](const mlir::ResultLayout& self, const std::string& raw) {
+            return unwrap(self.decodeBits(raw));
+          },
+          "raw"_a,
+          "Decode one MSB-first binary sample to logical output order.");
+
+  m.def(
+      "decode_counts",
+      [](std::map<std::string, size_t> counts, std::optional<size_t> width,
+         size_t shots, const std::optional<mlir::ResultLayout>& layout) {
+        return unwrap(
+            mlir::decodeCounts(std::move(counts), width, shots, layout));
+      },
+      "counts"_a, "width"_a, "shots"_a, "layout"_a = nb::none(),
+      "Validate binary counts and reconstruct logical outcomes, ignoring ASCII "
+      "spaces.");
+  m.def(
+      "decode_shots",
+      [](std::vector<std::string> samples, std::optional<size_t> width,
+         size_t shots, const std::optional<mlir::ResultLayout>& layout) {
+        return unwrap(
+            mlir::decodeShots(std::move(samples), width, shots, layout));
+      },
+      "samples"_a, "width"_a, "shots"_a, "layout"_a = nb::none(),
+      "Validate and reconstruct logical samples in shot order, ignoring ASCII "
+      "spaces.");
 
   nb::class_<mlir::CompiledProgram>(
-      m, "CompiledProgram", "A compiled program ready for QDMI submission.")
+      m, "CompiledProgram", nb::dynamic_attr(),
+      R"pb(A serialized program ready for QDMI submission.
+
+The object retains the target and format specification used for compilation.
+Submission checks that the destination supports them before creating a job.
+Its result layout reconstructs the program's classical output order from
+device samples.)pb")
+      .def_prop_ro("result_width", &mlir::CompiledProgram::resultWidth,
+                   "Logical bit width, or None for non-bit outputs.")
+      .def(
+          "_validate_environment",
+          [](const mlir::CompiledProgram& self,
+             const mlir::TargetEnvironment& environment) {
+            if (auto error = mlir::validateTargetCompatibility(
+                    self.environment(), environment)) {
+              throw nb::value_error(llvm::toString(std::move(error)).c_str());
+            }
+          },
+          "environment"_a,
+          "Check every program before submitting any format group in a "
+          "batch.")
+      .def_prop_ro(
+          "result_layout", &mlir::CompiledProgram::resultLayout,
+          "Logical output reconstruction, or None for an identity layout.")
       .def_prop_ro("program_format", &mlir::CompiledProgram::programFormat,
                    "The exact QDMI program format.")
       .def_prop_ro(
@@ -2430,62 +3069,136 @@ contracts.)pb");
           [](const mlir::CompiledProgram& self) {
             return self.environment().payloadSpecification();
           },
-          "The payload format and capabilities used for compilation.");
+          "The execution format and supported features used for compilation.");
 
   m.def(
       "compile_program", PythonInputAdapter<&compilePythonProgram>{inputTypes},
       "program"_a, nb::kw_only(), "target"_a = nb::none(),
       "output"_a = nb::none(), "copy"_a = false,
-      "qco_pipeline"_a = "mqt-qco-default",
-      "options"_a = mlir::CompilationOptions{},
-      R"pb(Compile a program or a homogeneous sequence for an optional hardware target.
+      "qco_pipeline"_a = "mqt-qco-default", "options"_a = nb::none(),
+      "ignore_input_layout"_a = false, "include_output_layout"_a = true,
+      R"pb(Compile a program or a homogeneous sequence for a gate set or hardware target.
 
-A sequence returns a list in input order, including for empty and singleton
-inputs. Elements must share one supported input kind; subclasses are accepted.
-Strings and paths are single inputs. Generators and binary buffers are unsupported.
+Pass one program to compile it, or a list or tuple of programs of the same
+input kind to compile a batch. A batch returns a list in input order, even when
+empty or containing only one program. Subclasses of supported input types are
+accepted. Strings and paths each represent one program; generators and binary
+buffers are unsupported.
 
 An explicit ``output`` selects each result's representation. Without it, a
-Qiskit target selects QuantumCircuit and a QDMI device selects
-:class:`CompiledProgram` for :func:`submit_program`. Otherwise, each input
-retains its format family: OpenQASM source returns :class:`OpenQASMProgram`,
+Qiskit target or environment using the Qiskit format selects QuantumCircuit. A QDMI
+backend, device or other device target environment selects :class:`CompiledProgram`
+for :func:`submit_program`. Otherwise, each input retains its format family:
+OpenQASM source returns :class:`OpenQASMProgram`,
 QC MLIR returns :class:`QCProgram`, jeff files return :class:`JeffProgram`, and
 QCO inputs return optimized QCO.
 
-Typed MLIR inputs are consumed; set ``copy=True`` to preserve them. Source text,
-paths, Qiskit circuits and OpenQASM programs remain reusable. Sequence input
-kinds are checked before compilation. Compilation stops at the first failure
-and returns no results; processed inputs, including the failing input, may be
-consumed, while later inputs remain usable.
+A target created by ``CompilerTarget.for_gate_set`` synthesizes gates without device placement.
+It preserves program-qubit order and idle qubits, including terminal permutations,
+and retains the input format family by default. Inputs must have fixed-width
+entry-block allocations and no static device-site references or layout metadata. Site-specific
+capabilities are rejected; ``NativeOperations.from_qiskit`` imports gates
+without physical placement.
+
+Compilation takes ownership of typed MLIR inputs, making the original objects
+unusable. Set ``copy=True`` to compile copies when you need the originals again.
+Source text, paths, Qiskit circuits, and OpenQASM programs remain reusable.
+
+For a batch, input kinds are checked before compilation starts. If compilation
+fails, no results are returned. Inputs processed up to and including the failing
+program may already have been consumed; later inputs remain usable.
 
 Args:
     program: Source text, a file path, a Qiskit circuit, a typed compiler program,
         or a homogeneous sequence of these inputs.
-    target: A CompilerTarget, Qiskit BackendV2 or Target, QDMI Device, or device ID.
+    target: A CompilerTarget, TargetEnvironment, Qiskit BackendV2 or Target,
+        QDMI Device, or device ID.
     output: The returned representation. QC_IMPORT and raw QCO are checkpoints
         before target compilation and cannot be combined with a target.
     copy: Preserve typed inputs by compiling copies. Defaults to False.
     qco_pipeline: The QCO pipeline, defaulting to "mqt-qco-default".
         Custom pipelines require no target.
     options: Shared compilation controls.
+    ignore_input_layout: Treat the current wires of a Qiskit input as fresh
+        program qubits. Defaults to False. True requires a Qiskit circuit input.
+    include_output_layout: Attach layout metadata to Qiskit and explicit QPY
+        outputs when available. Defaults to True. Physical wire indices and
+        measurement destinations are preserved either way. False requires
+        Qiskit or explicit QPY output.
 
-Device defaults prefer Adaptive QIR (binary, text), OpenQASM 3, IQM JSON, then Base QIR
-(binary, text). Select an exact execution format with
-:func:`submit_program` and its ``program_format`` argument. An explicit output
-need not be a device's execution format. Jeff output does not retain hardware
-placement.)pb");
+For a device, format selection prefers QPY when supported Qiskit is installed,
+then OpenQASM 3, Adaptive QIR (binary, then text), IQM JSON, Base QIR (binary,
+then text), and OpenQASM 2. Use a :class:`TargetEnvironment` to select an exact
+execution format. An explicit ``output`` can instead request a representation
+for inspection or exchange; it need not be executable on the device. Jeff output
+does not retain hardware placement.)pb");
+
+  m.def(
+      "serialize_program", &serializeProgram, "program"_a, nb::kw_only(),
+      "target"_a,
+      nb::sig("def serialize_program(program: QCProgram | "
+              "qiskit.circuit.QuantumCircuit, *, target: TargetEnvironment | "
+              "mqt.core.qdmi.Device | str) -> CompiledProgram"),
+      R"pb(Serialize an already native circuit without compiling or routing it.
+
+Use this for a circuit that already uses the device's native gates and physical
+sites. The caller must validate those gates and placements. For programs with
+fixed physical sites, serialization arranges final measurements in site order and
+records how to restore the requested output order. Dynamically allocated programs
+retain their classical outputs. The input remains available after serialization.
+
+Args:
+    program: A native Qiskit circuit or QC program with static target sites.
+    target: The destination device, registered device ID, or TargetEnvironment.
+)pb");
 
   m.def("submit_program", PythonInputAdapter<&submitProgram>{inputTypes},
         "program"_a, nb::kw_only(), "target"_a, "num_shots"_a = 1024,
-        "program_format"_a = nb::none(), "custom1"_a = nb::none(),
-        "custom2"_a = nb::none(), "custom3"_a = nb::none(),
-        "custom4"_a = nb::none(), "custom5"_a = nb::none(),
-        "options"_a = nb::none(),
+        "program_format"_a = nb::none(), "custom1"_a.noconvert() = nb::none(),
+        "custom2"_a.noconvert() = nb::none(),
+        "custom3"_a.noconvert() = nb::none(),
+        "custom4"_a.noconvert() = nb::none(),
+        "custom5"_a.noconvert() = nb::none(), "options"_a = nb::none(),
         R"pb(Compile source or submit a compiled program to a device.
 
 ``target`` accepts a registered device ID or an open device. For source input,
 ``program_format`` selects the exact QDMI execution format, including text or
-binary QIR; omitting it selects a supported native format. A compiled program
-retains its payload and must match the destination contract.)pb");
-}
+binary QIR; omitting it selects a supported native format.
 
+A compiled program reuses its serialized data after checking compatibility with
+the destination. Job results use the device's measurement order. When
+``compiled.result_layout`` is present, use its decoding methods to restore the
+program's output order. Source input that needs this mapping is rejected;
+compile it explicitly and keep the resulting :class:`CompiledProgram`.)pb");
+
+  m.def(
+      "_run_compiler",
+      [qpyAvailable](std::vector<std::string> arguments) {
+        if (arguments.empty()) {
+          throw nb::value_error(
+              "Compiler arguments must include the command name");
+        }
+        // LLVM command-line state cannot be reused or called concurrently.
+        static std::atomic<bool> invoked = false;
+        if (invoked.exchange(true)) {
+          throw std::runtime_error(
+              "The compiler command can only run once per process");
+        }
+        std::vector<char*> argv;
+        argv.reserve(arguments.size() + 1);
+        for (auto& argument : arguments) {
+          argv.push_back(argument.data());
+        }
+        argv.push_back(nullptr);
+        return mqtCoreRunCompiler(static_cast<int>(arguments.size()),
+                                  argv.data(),
+                                  qpyAvailable ? &exportQPYFile : nullptr);
+      },
+      "arguments"_a, nb::call_guard<nb::gil_scoped_release>(),
+      "Run the compiler command once. LLVM options can terminate the process.");
+
+  bindings::registerQDMIRuntime(m);
+  bindings::pennylane::registerBindings(m);
+  bindings::qiskit::registerResultBindings(m);
+}
 } // namespace mqt

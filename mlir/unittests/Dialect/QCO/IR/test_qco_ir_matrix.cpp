@@ -8,11 +8,14 @@
  * Licensed under the MIT License
  */
 
+#include "mqt/Dialect/MQT/Transforms/Passes.h"
 #include "mqt/Dialect/MQT/Utils/GatePowering.h"
 #include "mqt/Dialect/QCO/Builder/QCOProgramBuilder.h"
 #include "mqt/Dialect/QCO/IR/QCODialect.h"
+#include "mqt/Dialect/QCO/IR/QCOInterfaces.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/QCOUtils.h"
+#include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
 #include "mqt/Dialect/QCO/Utils/Matrix.h"
 #include "mqt/Support/Passes.h"
 
@@ -26,6 +29,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -35,6 +39,7 @@
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
@@ -56,6 +61,13 @@
 
 using namespace mlir;
 using namespace qco;
+
+static LogicalResult simplify(ModuleOp moduleOp) {
+  PassManager manager(moduleOp.getContext());
+  manager.addPass(mlir::mqt::createSimplifyQuantum());
+  populateQCOCleanupPipeline(manager);
+  return manager.run(moduleOp);
+}
 
 /// Build an ordinary function whose quantum results remain observable.
 template <typename Build>
@@ -128,15 +140,15 @@ static Value composedBodyWithNestedPow(QCOProgramBuilder& b) {
 }
 
 template <typename GateOp, typename Builder>
-static void assertCanonicalizedPowMatrixMatches(MLIRContext* context,
-                                                Builder&& build) {
+static void assertSimplifiedPowMatrixMatches(MLIRContext* context,
+                                             Builder&& build) {
   auto moduleOp =
       QCOProgramBuilder::build(context, std::forward<Builder>(build));
   ASSERT_TRUE(moduleOp);
 
   const auto expected = firstPowOp(*moduleOp).getUnitaryMatrix();
   ASSERT_TRUE(expected);
-  ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
+  ASSERT_TRUE(succeeded(simplify(*moduleOp)));
 
   auto funcOp = cast<func::FuncOp>(moduleOp->getBody()->front());
   EXPECT_TRUE(funcOp.getBody().template getOps<PowOp>().empty());
@@ -223,7 +235,7 @@ TEST_F(QCOMatrixTest, DenseUnitaryBuilderExposesMatrixAndFoldsIdentity) {
                 unitaries.front().getQubitsIn().front()),
             unitaries.front().getQubitsOut().front());
 
-  ASSERT_TRUE(succeeded(runQCOCleanupPipeline(*module)));
+  ASSERT_TRUE(succeeded(simplify(*module)));
   unitaries = llvm::to_vector(function.getBody().getOps<UnitaryOp>());
   ASSERT_EQ(unitaries.size(), 1U);
   EXPECT_TRUE(
@@ -242,7 +254,7 @@ TEST_F(QCOMatrixTest, DenseUnitaryBuilderExposesMatrixAndFoldsIdentity) {
       "matrix",
       DenseElementsAttr::get(
           matrixType, llvm::ArrayRef<std::complex<double>>(identityValues)));
-  ASSERT_TRUE(succeeded(runQCOCleanupPipeline(*module)));
+  ASSERT_TRUE(succeeded(simplify(*module)));
   EXPECT_TRUE(function.getBody().getOps<UnitaryOp>().empty());
 }
 
@@ -708,6 +720,15 @@ TEST_F(QCOMatrixTest, PowMatrixAvailabilityContract) {
   auto staticPow = firstPowOp(*staticModule);
   EXPECT_TRUE(staticPow.hasCompileTimeKnownUnitaryMatrix());
   EXPECT_TRUE(staticPow.getUnitaryMatrix().has_value());
+  // A subsequent integral power can make the fractional part observable.
+  for (const double exponent : {5.e-16, 1. - 0x1p-50}) {
+    const auto matrix = staticPow.getUnitaryMatrix(exponent);
+    ASSERT_TRUE(matrix);
+    const double phase =
+        std::numbers::pi * (exponent < 0.5 ? exponent : exponent - 1.);
+    const double expected = (exponent < 0.5 ? -0.5 : 0.5) * std::sin(phase);
+    EXPECT_NEAR((*matrix)(0, 1).imag() * 2048., expected * 2048., 3.e-13);
+  }
 
   makePowExponentDynamic(*staticModule);
   EXPECT_FALSE(staticPow.hasCompileTimeKnownUnitaryMatrix());
@@ -777,20 +798,20 @@ TEST_F(QCOMatrixTest, PowThirdXOpMatrix) {
   ASSERT_TRUE(cubed.isApprox(XOp::getUnitaryMatrix()));
 }
 
-TEST_F(QCOMatrixTest, CanonicalizedPowThirdXPreservesFullMatrix) {
-  assertCanonicalizedPowMatrixMatches<RXOp>(context.get(), powThirdX);
+TEST_F(QCOMatrixTest, SimplifiedPowThirdXPreservesFullMatrix) {
+  assertSimplifiedPowMatrixMatches<RXOp>(context.get(), powThirdX);
 }
 
-TEST_F(QCOMatrixTest, CanonicalizedPowHalfYPreservesFullMatrix) {
-  assertCanonicalizedPowMatrixMatches<RYOp>(context.get(), powHalfY);
+TEST_F(QCOMatrixTest, SimplifiedPowHalfYPreservesFullMatrix) {
+  assertSimplifiedPowMatrixMatches<RYOp>(context.get(), powHalfY);
 }
 
-TEST_F(QCOMatrixTest, CanonicalizedPowThirdSxPreservesFullMatrix) {
-  assertCanonicalizedPowMatrixMatches<RXOp>(context.get(), powThirdSx);
+TEST_F(QCOMatrixTest, SimplifiedPowThirdSxPreservesFullMatrix) {
+  assertSimplifiedPowMatrixMatches<RXOp>(context.get(), powThirdSx);
 }
 
-TEST_F(QCOMatrixTest, CanonicalizedPowThirdSxdgPreservesFullMatrix) {
-  assertCanonicalizedPowMatrixMatches<RXOp>(context.get(), powThirdSxdg);
+TEST_F(QCOMatrixTest, SimplifiedPowThirdSxdgPreservesFullMatrix) {
+  assertSimplifiedPowMatrixMatches<RXOp>(context.get(), powThirdSxdg);
 }
 
 TEST_F(QCOMatrixTest, PhaseProducingPowFoldsPreserveFullMatrixUnderControl) {
@@ -824,7 +845,7 @@ TEST_F(QCOMatrixTest, PhaseProducingPowFoldsPreserveFullMatrixUnderControl) {
     ASSERT_TRUE(moduleOp);
     OwningOpRef<ModuleOp> expected = moduleOp->clone();
 
-    ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
+    ASSERT_TRUE(succeeded(simplify(*moduleOp)));
     ASSERT_TRUE(verify(*moduleOp).succeeded());
     ::mqt::test::expectFullUnitaryEqual(*expected, *moduleOp, 2);
 
@@ -858,7 +879,7 @@ TEST_F(QCOMatrixTest, IntegralPowUFoldsPreserveFullMatrixUnderControl) {
     ASSERT_TRUE(moduleOp);
     OwningOpRef<ModuleOp> expected = moduleOp->clone();
 
-    ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
+    ASSERT_TRUE(succeeded(simplify(*moduleOp)));
     ASSERT_TRUE(verify(*moduleOp).succeeded());
     ::mqt::test::expectFullUnitaryEqual(*expected, *moduleOp, 2);
 
@@ -895,7 +916,7 @@ TEST_F(QCOMatrixTest, RejectedPowURemainsUnchanged) {
     ASSERT_TRUE(succeeded(verifyLinearity(*moduleOp)));
     OwningOpRef<ModuleOp> expected = moduleOp->clone();
 
-    ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
+    ASSERT_TRUE(succeeded(simplify(*moduleOp)));
     ASSERT_TRUE(verify(*moduleOp).succeeded());
     ASSERT_TRUE(succeeded(verifyLinearity(*moduleOp)));
     ::mqt::test::expectFullUnitaryEqual(*expected, *moduleOp, 2);
@@ -931,7 +952,7 @@ TEST_F(QCOMatrixTest, SensitiveIntegralPowUPreservesFullMatrix) {
     ASSERT_TRUE(succeeded(verifyLinearity(*moduleOp)));
     OwningOpRef<ModuleOp> expected = moduleOp->clone();
 
-    ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
+    ASSERT_TRUE(succeeded(simplify(*moduleOp)));
     ASSERT_TRUE(verify(*moduleOp).succeeded());
     ASSERT_TRUE(succeeded(verifyLinearity(*moduleOp)));
     ::mqt::test::expectFullUnitaryEqual(*expected, *moduleOp, 2);
@@ -946,38 +967,40 @@ TEST_F(QCOMatrixTest, FractionalPowURemainsUnchanged) {
   });
   ASSERT_TRUE(moduleOp);
 
-  ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
+  ASSERT_TRUE(succeeded(simplify(*moduleOp)));
   EXPECT_EQ(llvm::range_size(cast<func::FuncOp>(moduleOp->getBody()->front())
                                  .getBody()
                                  .getOps<PowOp>()),
             1U);
 }
 
-TEST_F(QCOMatrixTest, FractionalParameterizedPowDoesNotFold) {
-  for (const double angle : {
-           std::numbers::pi - 1e-12,
-           std::numbers::pi + 1e-12,
-           3.0 * std::numbers::pi,
+TEST_F(QCOMatrixTest, FractionalRotationPowersUsePrincipalEigenphases) {
+  constexpr double pi = std::numbers::pi;
+  for (const auto& [phase, angle, rootAngle, mustLower] : {
+           std::tuple{false, 1.5 * pi, 0.75 * pi, true},
+           std::tuple{false, 3.0 * pi, -0.5 * pi, false},
+           std::tuple{true, 4.0, 2.0 - pi, false},
        }) {
     SCOPED_TRACE(angle);
     auto moduleOp = QCOProgramBuilder::build(context.get(), [&](auto& b) {
-      auto q = b.allocQubit();
-      q = b.pow(0.5, q, [&](Value arg) { return b.rx(angle, arg); });
+      auto q = b.pow(0.5, b.allocQubit(), [&](Value target) {
+        return phase ? b.p(angle, target) : b.rx(angle, target);
+      });
       return b.measure(q).second;
     });
     ASSERT_TRUE(moduleOp);
-    const auto expected = firstPowOp(*moduleOp).getUnitaryMatrix();
-    ASSERT_TRUE(expected);
-
-    ASSERT_TRUE(runQCOCleanupPipeline(*moduleOp).succeeded());
-    auto powOps =
-        llvm::to_vector(cast<func::FuncOp>(moduleOp->getBody()->front())
-                            .getBody()
-                            .getOps<PowOp>());
-    ASSERT_EQ(powOps.size(), 1);
-    const auto actual = powOps.front().getUnitaryMatrix();
-    ASSERT_TRUE(actual);
-    EXPECT_TRUE(actual->isApprox(*expected));
+    ASSERT_TRUE(succeeded(simplify(*moduleOp)));
+    auto func = *moduleOp->getOps<func::FuncOp>().begin();
+    auto gates = func.getBody().getOps<UnitaryOpInterface>();
+    ASSERT_TRUE(llvm::hasSingleElement(gates));
+    auto gate = *gates.begin();
+    if (mustLower) {
+      EXPECT_FALSE(isa<PowOp>(gate.getOperation()));
+    }
+    const auto matrix = gate.getUnitaryMatrix<Matrix2x2>();
+    ASSERT_TRUE(matrix);
+    EXPECT_TRUE(matrix->isApprox(phase ? POp::unitaryMatrix(rootAngle)
+                                       : RXOp::unitaryMatrix(rootAngle)));
   }
 }
 
@@ -1137,7 +1160,7 @@ TEST_F(QCOMatrixTest, DcxCancellationPreservesOrderedOutputs) {
     });
     ASSERT_TRUE(program);
     OwningOpRef<ModuleOp> expected = program->clone();
-    ASSERT_TRUE(succeeded(runQCOCleanupPipeline(*program)));
+    ASSERT_TRUE(succeeded(simplify(*program)));
     ASSERT_TRUE(succeeded(verifyLinearity(*program)));
     ::mqt::test::expectFullUnitaryEqual(*expected, *program, 2);
     auto function = *program->getOps<func::FuncOp>().begin();
@@ -1159,7 +1182,7 @@ TEST_F(QCOMatrixTest, ControlledSwapRemainsConditional) {
     return SmallVector<Value>{controls[0], targets[0], targets[1]};
   });
   ASSERT_TRUE(program);
-  ASSERT_TRUE(succeeded(runQCOCleanupPipeline(*program)));
+  ASSERT_TRUE(succeeded(simplify(*program)));
   ASSERT_TRUE(succeeded(verifyLinearity(*program)));
   auto function = *program->getOps<func::FuncOp>().begin();
   auto controls = llvm::to_vector(function.getBody().getOps<CtrlOp>());

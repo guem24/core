@@ -46,8 +46,23 @@ namespace mlir::qir {
 /// Records the selected native QIS name until executable serialization.
 inline constexpr auto QIR_NATIVE_NAME_ATTR = "qir.native_name";
 
+/// Marks qubit arguments of opaque QIS declarations for resource counting.
+inline constexpr auto QIR_QUBIT_ARG_ATTR = "qir.qubit";
+
 /// Marks stores of qubit pointers into compiler-emitted control arrays/tuples.
 inline constexpr auto QIR_QUBIT_STORE_ATTR = "qir.qubit_store";
+
+/// Marks stores of static result pointers into compiler-emitted arrays.
+inline constexpr auto QIR_RESULT_STORE_ATTR = "qir.result_store";
+
+/// Remove unreferenced external functions whose name starts with the prefix.
+void removeUnusedDeclarations(ModuleOp moduleOp, StringRef prefix = {});
+
+/// Move terminal measurements after checking qubit use in source order.
+LogicalResult moveTerminalMeasurements(Block& body, Block& measurements);
+
+/// Verify Base Profile instructions and initialization of recorded results.
+LogicalResult verifyBaseInstructions(LLVM::LLVMFuncOp function);
 
 /// Normalize QIR profile module flags after MLIR-to-LLVM translation.
 ///
@@ -206,6 +221,8 @@ struct ClassicalRegister {
   bool booleanStorage = false;
   /// Number of bits in the register.
   std::variant<int64_t, Value> size = int64_t{0};
+  /// Adaptive Profile: first static result ID for a returned register.
+  int64_t resultOffset = 0;
   /// Base Profile: Pre-allocated result pointer for each bit.
   SmallVector<Value> results;
   /// Adaptive Profile: The backing array of Result pointers or i1 values.

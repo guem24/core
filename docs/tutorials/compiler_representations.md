@@ -120,21 +120,22 @@ second operation. `qco.ctrl` transfers both the control and target values, even
 though a controlled-X does not flip its control. The final `qco.sink` operations
 consume the values at the end of their lifetimes.
 
-This rule lets a rewrite follow the quantum data flow directly. It is not a
-claim that neighboring lines always act on the same qubit: follow their operands
-and results.
+To follow a qubit through the program, trace the operands and results of its
+operations. This is also how a rewrite finds the quantum data dependencies;
+neighboring lines may act on independent qubits.
 
 ## Run one optimization and check its meaning
 
-A **pass** inspects or transforms IR. The `canonicalize` pass applies registered
-rules that simplify operations, including cancellation of adjacent Hadamards on
-the same qubit. It can apply several such rules; it is not a Hadamard-only pass.
+A **pass** inspects or transforms IR. The `simplify-quantum` pass cancels
+inverse pairs, combines rotations and specializes gates. For example, it cancels
+adjacent Hadamards on the same qubit. `canonicalize` folds classical values and
+removes structural scaffolding while preserving supplied unitary gates.
 
 Predict the gate count, then run it on a copy:
 
 ```{code-cell} ipython3
 optimized = qco.copy()
-optimized.run_pass_pipeline("canonicalize")
+optimized.run_pass_pipeline("simplify-quantum")
 final_qc = optimized.to_qc(copy=True)
 
 before = qc.num_gates()
@@ -214,8 +215,8 @@ display(Code(compiled.ir, language="mlir"))
 ```
 
 Use `qco_pipeline="canonicalize"` to replace the default QCO optimization
-pipeline in a target-independent compilation. It does not remove the compiler's
-required preparation and output stages. See the
+pipeline with classical and structural cleanup in a target-independent
+compilation. The compiler still runs its preparation and output stages. See the
 [compiler guide](../mlir/mqt_compiler_collection.md#run-passes-explicitly) for
 composing passes; the tutorial's target compilation uses the coordinated target
 pipeline.
@@ -254,7 +255,7 @@ for hadamards in range(5):
     variant = source.replace("h a;\nh a;\nh a;", "h a;\n" * hadamards)
     original = QCProgram.from_openqasm_str(variant).to_qco()
     simplified = original.copy()
-    simplified.run_pass_pipeline("canonicalize")
+    simplified.run_pass_pipeline("simplify-quantum")
     np.testing.assert_allclose(
         build_functionality(simplified),
         build_functionality(original),
@@ -280,7 +281,7 @@ Hadamards across Z? Predict the final state before running:
 intervening = source.replace("h a;\nh a;\nh a;", "h a;\nz a;\nh a;")
 intervening_qco = QCProgram.from_openqasm_str(intervening).to_qco()
 simplified = intervening_qco.copy()
-simplified.run_pass_pipeline("canonicalize")
+simplified.run_pass_pipeline("simplify-quantum")
 np.testing.assert_allclose(
     build_functionality(simplified),
     build_functionality(intervening_qco),

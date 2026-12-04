@@ -14,11 +14,14 @@
 #include "mqt/Compiler/Programs.h"
 #include "mqt/bench/Generate.h"
 
+#include "NativeCommands.h"
+
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -35,62 +38,78 @@
 #include <utility>
 #include <variant>
 
-static llvm::cl::OptionCategory benchmarkOptions("Benchmark options");
-static llvm::cl::SubCommand listCommand("list",
-                                        "List the available benchmarks");
-static llvm::cl::SubCommand
-    describeCommand("describe",
-                    "Describe one benchmark instance specification schema");
-static llvm::cl::SubCommand
-    generateCommand("generate", "Generate one configured benchmark");
-static llvm::cl::SubCommand
-    evaluateCommand("evaluate", "Evaluate counts against a manifest");
+using llvm::createStringError;
+using llvm::Expected;
 
-static llvm::cl::opt<std::string> benchmarkId(llvm::cl::Positional,
-                                              llvm::cl::desc("<id>"),
-                                              llvm::cl::Required,
-                                              llvm::cl::cat(benchmarkOptions),
-                                              llvm::cl::sub(describeCommand));
+namespace {
+struct BenchmarkOptions {
+  llvm::cl::OptionCategory benchmarkOptions{"Benchmark options"};
+  llvm::cl::SubCommand listCommand{"list", "List the available benchmarks"};
+  llvm::cl::SubCommand describeCommand{
+      "describe", "Describe one benchmark instance specification schema"};
+  llvm::cl::SubCommand generateCommand{"generate",
+                                       "Generate one configured benchmark"};
+  llvm::cl::SubCommand evaluateCommand{"evaluate",
+                                       "Evaluate counts against a manifest"};
 
-static llvm::cl::opt<std::string> instanceSpecificationPath(
-    "instance-specification",
-    llvm::cl::desc(
-        "Instance specification JSON file, or '-' for standard input"),
-    llvm::cl::value_desc("file|-"), llvm::cl::Required,
-    llvm::cl::cat(benchmarkOptions), llvm::cl::sub(generateCommand));
+  llvm::cl::opt<std::string> benchmarkId{
+      llvm::cl::Positional, llvm::cl::desc("<id>"), llvm::cl::Required,
+      llvm::cl::cat(benchmarkOptions), llvm::cl::sub(describeCommand)};
 
-static llvm::cl::opt<std::string> outputFormat(
-    "format", llvm::cl::desc("Generated program format: qc or jeff"),
-    llvm::cl::value_desc("qc|jeff"), llvm::cl::Required,
-    llvm::cl::cat(benchmarkOptions), llvm::cl::sub(generateCommand));
+  llvm::cl::opt<std::string> instanceSpecificationPath{
+      "instance-specification",
+      llvm::cl::desc(
+          "Instance specification JSON file, or '-' for standard input"),
+      llvm::cl::value_desc("file|-"),
+      llvm::cl::Required,
+      llvm::cl::cat(benchmarkOptions),
+      llvm::cl::sub(generateCommand)};
 
-static llvm::cl::opt<std::string> outputDirectory(
-    "output", llvm::cl::desc("Directory for the program and manifest"),
-    llvm::cl::value_desc("directory"), llvm::cl::Required,
-    llvm::cl::cat(benchmarkOptions), llvm::cl::sub(generateCommand));
+  llvm::cl::opt<std::string> outputFormat{
+      "format",
+      llvm::cl::desc("Generated program format: qc or jeff"),
+      llvm::cl::value_desc("qc|jeff"),
+      llvm::cl::Required,
+      llvm::cl::cat(benchmarkOptions),
+      llvm::cl::sub(generateCommand)};
 
-static llvm::cl::opt<std::string> manifestInputPath(
-    "manifest", llvm::cl::desc("Benchmark manifest JSON file"),
-    llvm::cl::value_desc("file"), llvm::cl::Required,
-    llvm::cl::cat(benchmarkOptions), llvm::cl::sub(evaluateCommand));
+  llvm::cl::opt<std::string> outputDirectory{
+      "output",
+      llvm::cl::desc("Directory for the program and manifest"),
+      llvm::cl::value_desc("directory"),
+      llvm::cl::Required,
+      llvm::cl::cat(benchmarkOptions),
+      llvm::cl::sub(generateCommand)};
 
-static llvm::cl::opt<std::string> countsInputPath(
-    "counts", llvm::cl::desc("Counts JSON file, or '-' for standard input"),
-    llvm::cl::value_desc("file|-"), llvm::cl::Required,
-    llvm::cl::cat(benchmarkOptions), llvm::cl::sub(evaluateCommand));
+  llvm::cl::opt<std::string> manifestInputPath{
+      "manifest",
+      llvm::cl::desc("Benchmark manifest JSON file"),
+      llvm::cl::value_desc("file"),
+      llvm::cl::Required,
+      llvm::cl::cat(benchmarkOptions),
+      llvm::cl::sub(evaluateCommand)};
 
-[[nodiscard]] static llvm::Expected<std::string>
-readText(const std::string& path) {
+  llvm::cl::opt<std::string> countsInputPath{
+      "counts",
+      llvm::cl::desc("Counts JSON file, or '-' for standard input"),
+      llvm::cl::value_desc("file|-"),
+      llvm::cl::Required,
+      llvm::cl::cat(benchmarkOptions),
+      llvm::cl::sub(evaluateCommand)};
+};
+} // namespace
+
+[[nodiscard]] static Expected<std::string> readText(const std::string& path) {
   auto buffer = path == "-" ? llvm::MemoryBuffer::getSTDIN()
                             : llvm::MemoryBuffer::getFile(path);
   if (!buffer) {
-    return llvm::createStringError("failed to read '" + path +
-                                   "': " + buffer.getError().message());
+    return createStringError(llvm::formatv("failed to read '{0}': {1}", path,
+                                           buffer.getError().message()));
   }
   return (*buffer)->getBuffer().str();
 }
 
-[[nodiscard]] static llvm::Expected<bool>
+[[nodiscard]] static Expected<bool>
 pathExists(const std::filesystem::path& path) {
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
@@ -98,8 +117,8 @@ pathExists(const std::filesystem::path& path) {
     return false;
   }
   if (error) {
-    return llvm::createStringError("failed to inspect '" + path.string() +
-                                   "': " + error.message());
+    return createStringError(llvm::formatv("failed to inspect '{0}': {1}",
+                                           path.string(), error.message()));
   }
   return status.type() != std::filesystem::file_type::not_found;
 }
@@ -110,8 +129,8 @@ static llvm::Error validateOutputTarget(const std::filesystem::path& path) {
     return exists.takeError();
   }
   if (*exists) {
-    return llvm::createStringError("refusing to overwrite existing file '" +
-                                   path.string() + "'");
+    return createStringError(llvm::formatv(
+        "refusing to overwrite existing file '{0}'", path.string()));
   }
   return llvm::Error::success();
 }
@@ -134,7 +153,7 @@ siblingPath(const std::filesystem::path& finalPath,
   return finalPath.parent_path() / name;
 }
 
-[[nodiscard]] static llvm::Expected<OpenSibling>
+[[nodiscard]] static Expected<OpenSibling>
 createSibling(const std::filesystem::path& finalPath,
               const std::string_view purpose) {
   for (size_t attempt = 0; attempt < 32; ++attempt) {
@@ -146,17 +165,17 @@ createSibling(const std::filesystem::path& finalPath,
       return OpenSibling{.path = std::move(path), .descriptor = descriptor};
     }
     if (error != std::errc::file_exists) {
-      return llvm::createStringError(
-          "failed to create a " + std::string(purpose) + " file next to '" +
-          finalPath.string() + "': " + error.message());
+      return createStringError(
+          llvm::formatv("failed to create a {0} file next to '{1}': {2}",
+                        purpose, finalPath.string(), error.message()));
     }
   }
-  return llvm::createStringError("failed to choose a unique " +
-                                 std::string(purpose) + " file next to '" +
-                                 finalPath.string() + "'");
+  return createStringError(
+      llvm::formatv("failed to choose a unique {0} file next to '{1}'", purpose,
+                    finalPath.string()));
 }
 
-[[nodiscard]] static llvm::Expected<std::filesystem::path>
+[[nodiscard]] static Expected<std::filesystem::path>
 stageFile(const std::filesystem::path& finalPath,
           const std::string_view contents) {
   auto temporary = createSibling(finalPath, "tmp");
@@ -175,9 +194,9 @@ stageFile(const std::filesystem::path& finalPath,
                    << temporary->path.string()
                    << "': " << cleanupError.message() << '\n';
     }
-    return llvm::createStringError("failed to write temporary output for '" +
-                                   finalPath.string() +
-                                   "': " + error.message());
+    return createStringError(
+        llvm::formatv("failed to write temporary output for '{0}': {1}",
+                      finalPath.string(), error.message()));
   }
   return std::move(temporary->path);
 }
@@ -192,7 +211,7 @@ static void removeIfPresent(const std::optional<std::filesystem::path>& path) {
   }
 }
 
-[[nodiscard]] static llvm::Expected<const char*>
+[[nodiscard]] static Expected<const char*>
 programExtension(const std::string_view format) {
   if (format == "qc") {
     return ".qc.mlir";
@@ -200,13 +219,13 @@ programExtension(const std::string_view format) {
   if (format == "jeff") {
     return ".jeff";
   }
-  return llvm::createStringError("unsupported output format '" +
-                                 std::string(format) + "'");
+  return createStringError(
+      llvm::formatv("unsupported output format '{0}'", format));
 }
 
-[[nodiscard]] static llvm::Expected<int>
-publish(mqt::bench::GeneratedBenchmark generated, const std::string_view format,
-        const std::filesystem::path& directory) {
+[[nodiscard]] static Expected<int>
+publish(::mqt::bench::GeneratedBenchmark generated,
+        const std::string_view format, const std::filesystem::path& directory) {
   auto extension = programExtension(format);
   if (!extension) {
     return extension.takeError();
@@ -214,19 +233,19 @@ publish(mqt::bench::GeneratedBenchmark generated, const std::string_view format,
   std::error_code error;
   std::filesystem::create_directories(directory, error);
   if (error) {
-    return llvm::createStringError("failed to create output directory '" +
-                                   directory.string() +
-                                   "': " + error.message());
+    return createStringError(
+        llvm::formatv("failed to create output directory '{0}': {1}",
+                      directory.string(), error.message()));
   }
   const auto directoryExists = std::filesystem::is_directory(directory, error);
   if (error) {
-    return llvm::createStringError("failed to inspect output directory '" +
-                                   directory.string() +
-                                   "': " + error.message());
+    return createStringError(
+        llvm::formatv("failed to inspect output directory '{0}': {1}",
+                      directory.string(), error.message()));
   }
   if (!directoryExists) {
-    return llvm::createStringError("output path is not a directory: '" +
-                                   directory.string() + "'");
+    return createStringError(llvm::formatv(
+        "output path is not a directory: '{0}'", directory.string()));
   }
 
   const auto baseName = generated.benchmarkId + "-" + generated.caseId;
@@ -249,9 +268,9 @@ publish(mqt::bench::GeneratedBenchmark generated, const std::string_view format,
   } else {
     auto compiled = mlir::runDefaultPipeline(std::move(generated.program),
                                              mlir::ProgramFormat::Jeff);
-    if (mlir::failed(compiled)) {
-      llvm::errs() << generated.benchmarkId
-                   << ": failed to build the jeff program\n";
+    if (!compiled) {
+      llvm::errs() << generated.benchmarkId << ": "
+                   << llvm::toString(compiled.takeError()) << "\n";
       return 1;
     }
     const auto bytes = std::get<mlir::JeffProgram>(*compiled).toBytes();
@@ -310,56 +329,50 @@ publish(mqt::bench::GeneratedBenchmark generated, const std::string_view format,
   return 0;
 }
 
-[[nodiscard]] static llvm::Expected<int>
-generateFromInstanceSpecification(const std::string& instanceSpecification,
-                                  const std::string& source) {
-  auto generated = mqt::bench::generate(instanceSpecification, source);
-  if (mlir::failed(generated)) {
-    return 1;
-  }
-  return publish(std::move(*generated), outputFormat,
-                 std::filesystem::path(outputDirectory.getValue()));
-}
-
-static llvm::Expected<int> run() {
-  if (listCommand) {
-    llvm::outs() << mqt::bench::listBenchmarksJSON() << '\n';
+static Expected<int> run(const BenchmarkOptions& cli) {
+  if (cli.listCommand) {
+    llvm::outs() << ::mqt::bench::listBenchmarksJSON() << '\n';
     return 0;
   }
-  if (describeCommand) {
-    auto result = mqt::bench::describeBenchmarkJSON(benchmarkId);
+  if (cli.describeCommand) {
+    auto result = ::mqt::bench::describeBenchmarkJSON(cli.benchmarkId);
     if (!result) {
       return result.takeError();
     }
     llvm::outs() << *result << '\n';
     return 0;
   }
-  if (generateCommand) {
-    auto instanceSpecification = readText(instanceSpecificationPath);
+  if (cli.generateCommand) {
+    auto instanceSpecification = readText(cli.instanceSpecificationPath);
     if (!instanceSpecification) {
       return instanceSpecification.takeError();
     }
-    const auto source = instanceSpecificationPath == "-"
+    const auto source = cli.instanceSpecificationPath == "-"
                             ? "<stdin>"
-                            : instanceSpecificationPath.getValue();
-    return generateFromInstanceSpecification(*instanceSpecification, source);
-  }
-  if (evaluateCommand) {
-    if (manifestInputPath == "-") {
-      return llvm::createStringError("--manifest requires a file path");
+                            : cli.instanceSpecificationPath.getValue();
+    auto generated = ::mqt::bench::generate(*instanceSpecification, source);
+    if (mlir::failed(generated)) {
+      return 1;
     }
-    auto manifest = readText(manifestInputPath);
+    return publish(std::move(*generated), cli.outputFormat,
+                   std::filesystem::path(cli.outputDirectory.getValue()));
+  }
+  if (cli.evaluateCommand) {
+    if (cli.manifestInputPath == "-") {
+      return createStringError("--manifest requires a file path");
+    }
+    auto manifest = readText(cli.manifestInputPath);
     if (!manifest) {
       return manifest.takeError();
     }
-    auto counts = readText(countsInputPath);
+    auto counts = readText(cli.countsInputPath);
     if (!counts) {
       return counts.takeError();
     }
     const auto countsSource =
-        countsInputPath == "-" ? "<stdin>" : countsInputPath.getValue();
-    auto result = mqt::bench::evaluateJSON(*manifest, *counts,
-                                           manifestInputPath, countsSource);
+        cli.countsInputPath == "-" ? "<stdin>" : cli.countsInputPath.getValue();
+    auto result = ::mqt::bench::evaluateJSON(
+        *manifest, *counts, cli.manifestInputPath, countsSource);
     if (!result) {
       return result.takeError();
     }
@@ -370,12 +383,13 @@ static llvm::Expected<int> run() {
   return 1;
 }
 
-int main(int argc, char** argv) {
-  llvm::cl::HideUnrelatedOptions(benchmarkOptions);
+int mqtCoreRunBench(int argc, char** argv) {
+  BenchmarkOptions cli;
+  llvm::cl::HideUnrelatedOptions(cli.benchmarkOptions);
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "Generate and evaluate structured quantum benchmarks\n");
 
-  auto result = run();
+  auto result = run(cli);
   if (!result) {
     llvm::errs() << llvm::toString(result.takeError()) << '\n';
     return 1;
