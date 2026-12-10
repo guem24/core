@@ -22,11 +22,7 @@ def QAssertDialect : Dialect {
         state (`eq`), and lying in a span of basis states (`span`).
 
         Assertions act on QCO qubits. They do not change the state and return
-        their qubits in the same order. They implement QCO's `WireOpInterface`,
-        so QCO follows their qubits through `qco.if`, loops, and functions. They
-        are not unitaries, so passes do not treat them as gates, and QCO rejects
-        them inside the body of `qco.ctrl`, `qco.inv`, or `qco.pow`, and inside
-        an `mqt.unitary` function.
+        their qubits in the same order. They implement QCO's `WireOpInterface`.
     }];
   let cppNamespace = "::mlir::qassert";
   let dependentDialects = ["::mlir::qco::QCODialect"];

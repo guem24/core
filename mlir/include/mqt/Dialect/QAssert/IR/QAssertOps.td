@@ -23,12 +23,8 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 class QAssertOp<string mnemonic, list<Trait> traits = []>
     : Op<QAssertDialect, mnemonic, traits>;
 
-// Assertions implement QCO's `WireOpInterface`: they return their qubits
-// unchanged and in the same order. QCO follows qubits through operations
-// with this interface, so assertions can be used in `qco.if`, loops, and
-// functions. They are not unitaries, so no pass treats them as gates, and QCO
-// rejects them in `qco.ctrl`, `qco.inv`, and `qco.pow` bodies and in
-// `mqt.unitary` functions.
+// Assertions return their qubits unchanged and in the same order, and
+// implement QCO's `WireOpInterface`.
 class QAssertQubitsOp<string mnemonic, list<Trait> traits = []>
     : QAssertOp<mnemonic,
                 !listconcat([Pure, WireOpInterface,
