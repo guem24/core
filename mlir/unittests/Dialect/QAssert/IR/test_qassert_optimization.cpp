@@ -186,8 +186,8 @@ TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsObservedGates) {
 }
 
 TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsAssertionInIf) {
-  // The if contains only the assertion, which remove-dead-gates does not
-  // erase, so the pass must keep the if.
+  // The if contains only the assertion. remove-dead-gates keeps a region
+  // operation that contains an assertion, and with it the gate before it.
   auto moduleOp = parse(withAssertion(R"mlir(
     module {
       func.func @main() -> i1 {
@@ -237,6 +237,36 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<AssertionCase>& info) {
       return std::string(info.param.name);
     });
+
+TEST_F(QAssertOptimizationTest, RemoveDeadGatesRemovesIfWithoutAssertion) {
+  // Control: the same dead if with a gate instead of an assertion is removed
+  // together with the gate before it.
+  auto moduleOp = parse(R"mlir(
+    module {
+      func.func @main() -> i1 {
+        %m0 = qco.alloc : !qco.qubit
+        %p0 = qco.alloc : !qco.qubit
+        %m1, %c = qco.measure %m0 : !qco.qubit
+        %p1 = qco.h %p0 : !qco.qubit
+        %p2 = qco.if %c args(%x0 = %p1) -> (!qco.qubit) {
+          %x1 = qco.x %x0 : !qco.qubit
+          qco.yield %x1 : !qco.qubit
+        } else args(%x0 = %p1) {
+          qco.yield %x0 : !qco.qubit
+        }
+        qco.sink %m1 : !qco.qubit
+        qco.sink %p2 : !qco.qubit
+        return %c : i1
+      }
+    }
+  )mlir");
+  ASSERT_TRUE(moduleOp);
+
+  ASSERT_TRUE(runPass(*moduleOp, qco::createRemoveDeadGates()).succeeded());
+
+  EXPECT_EQ(count<qco::IfOp>(*moduleOp), 0);
+  EXPECT_EQ(count<qco::HOp>(*moduleOp), 0);
+}
 
 //===----------------------------------------------------------------------===//
 // Several assertions

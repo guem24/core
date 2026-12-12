@@ -46,20 +46,10 @@ LogicalResult removeZeroRotation(Op op, PatternRewriter& rewriter) {
 /// Fold QCO if operations with literal conditions, without changing signatures.
 void populateFoldStaticIfPatterns(RewritePatternSet& patterns);
 
-/// Check whether dead-gate removal erases @p op when its outputs are dead.
-///
-/// These are the region-free wire operations that `tryEliminateDeadGateValue`
-/// erases. Other wire operations, for example from dialects that build on QCO,
-/// end the backward walk instead.
-[[nodiscard]] inline bool isErasableDeadWireOp(Operation* op) {
-  return isa<UnitaryOpInterface, MeasureOp, ResetOp>(op);
-}
-
 /// Check if given quantum operation is unused (i.e., only used by sinks
 /// or resets and has no memory effects).
 ///
-/// An operation with regions is unused only if dead-gate removal would also
-/// erase every region-free wire operation nested in it.
+/// Assertions and operations that contain one count as used.
 ///
 /// @param op The operation to check.
 /// @return bool True if the operation is unused, false otherwise.
@@ -69,18 +59,15 @@ inline bool checkDeadGate(Operation* op) {
     // effects, which should never be considered dead.
     return false;
   }
-  if (op->getNumRegions() != 0) {
-    const auto keepsRegionAlive = [](Operation* nested) {
-      return nested->getNumRegions() == 0 && isa<WireOpInterface>(nested) &&
-             !isErasableDeadWireOp(nested);
-    };
-    const auto result = op->walk([&](Operation* nested) {
-      return keepsRegionAlive(nested) ? WalkResult::interrupt()
-                                      : WalkResult::advance();
-    });
-    if (result.wasInterrupted()) {
-      return false;
-    }
+  // Keep assertions and operations that contain one. QAssert builds on QCO,
+  // so its dialect is named here instead of linked.
+  const auto containsAssertion = op->walk([](Operation* nested) {
+    return nested->getName().getDialectNamespace() == "qassert"
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
+  });
+  if (containsAssertion.wasInterrupted()) {
+    return false;
   }
   return llvm::all_of(op->getUsers(), [](Operation* user) {
     return isa<SinkOp, ResetOp>(user);
@@ -396,13 +383,10 @@ inline LogicalResult tryEliminateDeadGateValue(Value qubit,
   auto* currentOp = qubit.getDefiningOp();
   auto success = false;
   while (currentOp != nullptr) {
-    if (!checkDeadGate(currentOp) ||
-        (currentOp->getNumRegions() == 0 && !isErasableDeadWireOp(currentOp))) {
+    if (!checkDeadGate(currentOp)) {
       break;
     }
 
-    // The guard above uses isErasableDeadWireOp, so a new region-free case
-    // here must also be added there.
     qubit =
         TypeSwitch<Operation*, Value>(currentOp)
             .Case<MeasureOp>([&](auto measureOp) {
