@@ -18,6 +18,7 @@
 
 #include "mlir/IR/Block.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Visitors.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 
@@ -48,12 +49,24 @@ void populateFoldStaticIfPatterns(RewritePatternSet& patterns);
 /// Check if given quantum operation is unused (i.e., only used by sinks
 /// or resets and has no memory effects).
 ///
+/// Assertions and operations that contain one count as used.
+///
 /// @param op The operation to check.
 /// @return bool True if the operation is unused, false otherwise.
 inline bool checkDeadGate(Operation* op) {
   if (!isMemoryEffectFree(op)) {
     // This ignores operations and regions that have children with memory
     // effects, which should never be considered dead.
+    return false;
+  }
+  // Keep assertions and operations that contain one. QAssert builds on QCO,
+  // so its dialect is named here instead of linked.
+  const auto containsAssertion = op->walk([](Operation* nested) {
+    return nested->getName().getDialectNamespace() == "qassert"
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
+  });
+  if (containsAssertion.wasInterrupted()) {
     return false;
   }
   return llvm::all_of(op->getUsers(), [](Operation* user) {
