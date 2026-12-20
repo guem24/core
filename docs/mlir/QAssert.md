@@ -8,5 +8,6 @@ tocdepth: 3
 
 ## Use with QCO
 
-No pass evaluates, lowers, or removes assertions yet. Optimization passes keep
-them because each assertion consumes and returns its qubits.
+No pass evaluates, lowers, or removes assertions yet. Assertions are pure and
+implement QCO's `WireOpInterface`, so they can be used inside `qco.if`, loops,
+and functions.

@@ -10,6 +10,7 @@
 #define MLIR_DIALECT_QASSERT_IR_QASSERTOPS_TD
 
 include "mqt/Dialect/QCO/IR/QCOTypes.td"
+include "mqt/Dialect/QCO/IR/QCOInterfaces.td"
 include "mqt/Dialect/QAssert/IR/QAssertDialect.td"
 
 include "mlir/IR/OpBase.td"
@@ -22,17 +23,43 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 class QAssertOp<string mnemonic, list<Trait> traits = []>
     : Op<QAssertDialect, mnemonic, traits>;
 
+// Assertions return their qubits unchanged and in the same order, and
+// implement QCO's `WireOpInterface`.
 class QAssertQubitsOp<string mnemonic, list<Trait> traits = []>
     : QAssertOp<mnemonic,
-                !listconcat([Pure, RangedTypesMatchWith<
-                                       "input and output qubit types match",
-                                       "qubits_in", "qubits_out", "$_self">],
+                !listconcat([Pure, WireOpInterface,
+                             RangedTypesMatchWith<
+                                 "input and output qubit types match",
+                                 "qubits_in", "qubits_out", "$_self">],
                             traits)> {
   let arguments =
       (ins Arg<Variadic<QubitType>, "the target qubits">:$qubits_in);
   let results = (outs Variadic<QubitType>:$qubits_out);
   let assemblyFormat = "$qubits_in attr-dict `:` type($qubits_in)";
   let hasVerifier = 1;
+
+  // `WireOpInterface` methods: result i continues operand i.
+  let extraClassDeclaration = [{
+    Value getInputQubit(size_t i) { return getQubitsIn()[i]; }
+    OperandRange getInputQubits() { return getQubitsIn(); }
+    Value getOutputQubit(size_t i) { return getQubitsOut()[i]; }
+    ResultRange getOutputQubits() { return getQubitsOut(); }
+    Value getInputForOutput(Value output) {
+      if (auto result = dyn_cast<OpResult>(output);
+          result && result.getOwner() == getOperation()) {
+        return getQubitsIn()[result.getResultNumber()];
+      }
+      return {};
+    }
+    Value getOutputForInput(Value input) {
+      for (auto [in, out] : llvm::zip_equal(getQubitsIn(), getQubitsOut())) {
+        if (in == input) {
+          return out;
+        }
+      }
+      return {};
+    }
+  }];
 }
 
 def SupOp : QAssertQubitsOp<"sup"> {
