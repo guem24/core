@@ -15,6 +15,7 @@ add_executable(
   test_iqm_json_pipeline.cpp
   test_parameter_binding.cpp
   test_program_inspection.cpp
+  test_qassert_pipeline.cpp
   test_resonator_routing.cpp)
 set_target_properties(
   mqt-core-mlir-unittests-compiler

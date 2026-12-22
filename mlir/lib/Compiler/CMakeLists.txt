@@ -126,6 +126,7 @@ add_mlir_library(
   MLIRIQMTarget
   MLIRTransformUtils
   MLIRMQTTransforms
+  MLIRQAssertTransforms
   MLIRQCOToQC
   MLIRQCOToJeff
   MLIRQCToQIR

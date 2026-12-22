@@ -14,6 +14,7 @@
 #include "mqt/Conversion/CBitToMemRef/CBitToMemRef.h"
 #include "mqt/Dialect/MQT/IR/MQTAttributes.h"
 #include "mqt/Dialect/MQT/Transforms/Passes.h"
+#include "mqt/Dialect/QAssert/Transforms/Passes.h"
 #include "mqt/Dialect/QC/Transforms/Passes.h"
 #include "mqt/Dialect/QCO/Transforms/Passes.h"
 #include "mqt/Dialect/QIR/Transforms/Passes.h"
@@ -105,6 +106,7 @@ void registerMQTCompilerPasses() {
     qc::registerShrinkQubitRegistersPass();
     qtensor::registerShrinkQTensorToFitPass();
     qir::registerQIRPasses();
+    qassert::registerStripAssertions();
     PassPipelineRegistration<>("mqt-qco-default",
                                "Run the default MQT QCO optimization pipeline.",
                                populateDefaultQCOOptimizationPipeline);

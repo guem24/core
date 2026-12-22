@@ -486,6 +486,8 @@ public:
 
   /// Compile for a target and attach layout metadata when possible.
   ///
+  /// Remove QAssert assertions while preparing the program.
+  ///
   /// Compose an attached layout without sites, such as an imported Qiskit
   /// layout, with placement and routing when every qubit is allocated in the
   /// entry block. Reject other layout metadata. Do not rely on the program
@@ -496,6 +498,8 @@ public:
 
   /// Synthesize native operations without routing.
   ///
+  /// Remove QAssert assertions while preparing the program.
+  ///
   /// For device targets, allocated program qubits require all-to-all
   /// connectivity and receive layout metadata when possible. Static references
   /// keep their device site IDs and must fit the target topology. Do not rely
@@ -504,12 +508,13 @@ public:
   synthesizeForTarget(const TargetEnvironment& environment,
                       const CompilationOptions& options = {});
 
-  /// Consume this program and convert it to QC.
+  /// Consume this program, remove QAssert assertions, and convert it to QC.
   ///
   /// Expand virtual resonator couplings using the attached execution target.
   [[nodiscard]] FailureOr<QCProgram> intoQC() &&;
 
-  /// Consume this program and convert it to `jeff` MLIR.
+  /// Consume this program, remove QAssert assertions, and convert it to `jeff`
+  /// MLIR.
   [[nodiscard]] FailureOr<JeffProgram> intoJeff() &&;
 
   /// Return MQT Core's static entry-point gate count.

@@ -16,9 +16,11 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/Region.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
+#include "mlir/Transforms/InliningUtils.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -40,6 +42,21 @@
 using namespace mlir;
 using namespace mlir::qassert;
 
+namespace {
+
+/// Lets the inliner copy functions that contain assertions into their callers.
+struct QAssertInlinerInterface final : DialectInlinerInterface {
+  using DialectInlinerInterface::DialectInlinerInterface;
+
+  bool isLegalToInline(Operation* /*operation*/, Region* /*destination*/,
+                       bool /*wouldBeCloned*/,
+                       IRMapping& /*valueMapping*/) const final {
+    return true;
+  }
+};
+
+} // namespace
+
 //===----------------------------------------------------------------------===//
 // Dialect
 //===----------------------------------------------------------------------===//
@@ -47,6 +64,7 @@ using namespace mlir::qassert;
 #include "mqt/Dialect/QAssert/IR/QAssertOpsDialect.cpp.inc"
 
 void QAssertDialect::initialize() {
+  addInterfaces<QAssertInlinerInterface>();
   addOperations<
 #define GET_OP_LIST
 #include "mqt/Dialect/QAssert/IR/QAssertOps.cpp.inc"
