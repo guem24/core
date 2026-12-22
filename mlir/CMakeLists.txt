@@ -64,6 +64,7 @@ add_dependencies(
   QCToQCOIncGen
   QCToQIRIncGen
   MLIRMQTTransformsIncGen
+  MLIRQAssertTransformsIncGen
   MLIRQCTransformsIncGen
   MLIRQCOTransformsIncGen
   MLIRQIRTransformsIncGen

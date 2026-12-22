@@ -8,6 +8,12 @@ tocdepth: 3
 
 ## Use with QCO
 
-No pass evaluates, lowers, or removes assertions yet. Assertions are pure and
-implement QCO's `WireOpInterface`, so they can be used inside `qco.if`, loops,
-and functions.
+No pass evaluates assertions yet; `qassert-strip` removes them. Assertions are
+pure and implement QCO's `WireOpInterface`, so they can be used inside `qco.if`,
+loops, and functions.
+
+## Passes
+
+```{include} Passes/QAssertTransforms.md
+
+```

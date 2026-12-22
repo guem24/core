@@ -29,6 +29,7 @@ add_mlir_library(
   MLIRTransformUtils
   MLIRCBitToMemRef
   MLIRMQTTransforms
+  MLIRQAssertTransforms
   MLIRQCTransforms
   MLIRQCOTransforms
   MLIRQIRTransforms
