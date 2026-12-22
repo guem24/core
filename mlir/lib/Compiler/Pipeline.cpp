@@ -18,6 +18,7 @@
 #include "mqt/Dialect/MQT/IR/MQTAttributes.h"
 #include "mqt/Dialect/MQT/Transforms/GlobalPhaseNormalization.h"
 #include "mqt/Dialect/MQT/Transforms/Passes.h"
+#include "mqt/Dialect/QAssert/Transforms/Passes.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/Transforms/Passes.h"
 #include "mqt/Dialect/QCO/Utils/LinearityUtils.h"
@@ -308,6 +309,7 @@ FailureOr<QCProgram> QCOProgram::intoQC() && {
   if (failed(runWithPassManager(
           moduleOp,
           [](OpPassManager& pm) {
+            pm.addPass(qassert::createStripAssertions());
             pm.addPass(createQCOToQC());
             pm.addPass(createLowerResonatorCZPass());
           },
@@ -324,6 +326,7 @@ FailureOr<JeffProgram> QCOProgram::intoJeff() && {
       failed(runWithPassManager(
           moduleOp,
           [](OpPassManager& pm) {
+            pm.addPass(qassert::createStripAssertions());
             pm.addPass(mqt::createUnrollModifiers());
             pm.addPass(createQCOToJeff());
           },

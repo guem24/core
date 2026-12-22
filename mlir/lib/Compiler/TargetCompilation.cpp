@@ -17,6 +17,7 @@
 #include "mqt/Dialect/MQT/IR/MQTDialect.h"
 #include "mqt/Dialect/MQT/IR/QubitLayout.h"
 #include "mqt/Dialect/MQT/Transforms/Passes.h"
+#include "mqt/Dialect/QAssert/Transforms/Passes.h"
 #include "mqt/Dialect/QCO/IR/QCOOps.h"
 #include "mqt/Dialect/QCO/QCOUtils.h"
 #include "mqt/Dialect/QCO/Transforms/Mapping/Mapping.h"
@@ -298,6 +299,8 @@ static LogicalResult verifyInputLayout(ModuleOp moduleOp) {
 }
 
 static void populateTargetPreparationCleanup(OpPassManager& pm) {
+  // Target passes expect only gates; routing stalls on assertions.
+  pm.addPass(qassert::createStripAssertions());
   // The module cleanup owns canonicalization and dead symbols.
   pm.addPass(createInlinerPass({}, [](OpPassManager&) {}));
   // Defer tensor shrinking until decomposition and placement.
