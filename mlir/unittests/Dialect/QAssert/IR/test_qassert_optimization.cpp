@@ -23,6 +23,7 @@
 #include "gtest/gtest.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -55,6 +56,7 @@ protected:
     DialectRegistry registry;
     registry.insert<arith::ArithDialect, func::FuncDialect,
                     qassert::QAssertDialect, qco::QCODialect>();
+    func::registerInlinerExtension(registry);
     context = std::make_unique<MLIRContext>(registry);
     context->loadAllAvailableDialects();
   }
@@ -217,6 +219,46 @@ TEST_P(QAssertSingleAssertionTest, RemoveDeadGatesKeepsAssertionInIf) {
   EXPECT_EQ(count<qco::IfOp>(*moduleOp), 1);
   EXPECT_EQ(assertions(*moduleOp).size(), 1);
   EXPECT_EQ(count<qco::HOp>(*moduleOp), 1);
+}
+
+TEST_P(QAssertSingleAssertionTest, InlinerCopiesAssertionToEachCall) {
+  // The second call swaps the qubits, so each copy must use the qubits of its
+  // own call.
+  auto moduleOp = parse(withAssertion(R"mlir(
+    module {
+      func.func private @check(%a1 : !qco.qubit, %b0 : !qco.qubit)
+          -> (!qco.qubit, !qco.qubit) {
+        ASSERTION
+        return %a2, %b1 : !qco.qubit, !qco.qubit
+      }
+      func.func @main() {
+        %p0 = qco.alloc : !qco.qubit
+        %q0 = qco.alloc : !qco.qubit
+        %p1, %q1 = func.call @check(%p0, %q0)
+            : (!qco.qubit, !qco.qubit) -> (!qco.qubit, !qco.qubit)
+        %p2 = qco.h %p1 : !qco.qubit
+        %q2 = qco.x %q1 : !qco.qubit
+        %q3, %p3 = func.call @check(%q2, %p2)
+            : (!qco.qubit, !qco.qubit) -> (!qco.qubit, !qco.qubit)
+        qco.sink %p3 : !qco.qubit
+        qco.sink %q3 : !qco.qubit
+        return
+      }
+    }
+  )mlir"));
+  ASSERT_TRUE(moduleOp);
+
+  ASSERT_TRUE(runPass(*moduleOp, createInlinerPass()).succeeded());
+
+  EXPECT_EQ(count<func::CallOp>(*moduleOp), 0);
+  EXPECT_EQ(count<func::FuncOp>(*moduleOp), 1);
+  EXPECT_TRUE(qco::verifyLinearity(*moduleOp).succeeded());
+  auto ops = assertions(*moduleOp);
+  ASSERT_EQ(ops.size(), 2);
+  EXPECT_TRUE(ops[0]->getOperand(0).getDefiningOp<qco::AllocOp>());
+  EXPECT_TRUE(ops[0]->getOperand(1).getDefiningOp<qco::AllocOp>());
+  EXPECT_TRUE(ops[1]->getOperand(0).getDefiningOp<qco::XOp>());
+  EXPECT_TRUE(ops[1]->getOperand(1).getDefiningOp<qco::HOp>());
 }
 
 INSTANTIATE_TEST_SUITE_P(

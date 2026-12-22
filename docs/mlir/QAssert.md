@@ -10,7 +10,7 @@ tocdepth: 3
 
 No pass evaluates assertions yet; `qassert-strip` removes them. Assertions are
 pure and implement QCO's `WireOpInterface`, so they can be used inside `qco.if`,
-loops, and functions.
+loops, and functions. Inlining a function copies its assertions to each call.
 
 ## Passes
 
